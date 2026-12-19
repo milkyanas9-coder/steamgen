@@ -1,0 +1,799 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-19T00:10:02+00:00",
+  "description": "Riot size-comparison tile appearance prototypes",
+  "source_captures": "C:\\Users\\mehdi\\Desktop\\cariant\\steamgen\\artifacts\\runs\\riot_probe",
+  "labels": [
+    "bird",
+    "game controller",
+    "smartphone",
+    "surfboard"
+  ],
+  "count": 98,
+  "items": [
+    {
+      "file": "bird_09026f6eb0.png",
+      "label": "bird",
+      "source": "20261218_234004/attempt01_c01",
+      "tile": 7,
+      "sha1": "09026f6eb0a7f0172e39d6e23101bc6c4bf64d5a",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_1c7ee5f2a9.png",
+      "label": "bird",
+      "source": "20261218_234149/attempt01_c01",
+      "tile": 6,
+      "sha1": "1c7ee5f2a93b19e1da92825d014cd373d6f5a856",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_25d1babd32.png",
+      "label": "bird",
+      "source": "20261218_234149/attempt02_c01",
+      "tile": 4,
+      "sha1": "25d1babd328ad26eab3d7adf68742726d631311a",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_26bed959fb.png",
+      "label": "bird",
+      "source": "20261218_233832/attempt02",
+      "tile": 4,
+      "sha1": "26bed959fb4a5c8d31b843742ffa0e5f12ab9be4",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_2de5c50400.png",
+      "label": "bird",
+      "source": "20261218_233832/attempt02",
+      "tile": 3,
+      "sha1": "2de5c50400ecd6031e56d588fd095864c0f44ae5",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_2e8ff1bfd4.png",
+      "label": "bird",
+      "source": "20261218_234004/attempt01_c01",
+      "tile": 8,
+      "sha1": "2e8ff1bfd4964b40c29c217ad7b5a6cc7124e66b",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_3ab51dbf8e.png",
+      "label": "bird",
+      "source": "20261218_234149/attempt01_c01",
+      "tile": 5,
+      "sha1": "3ab51dbf8e75ec8d3842a3e7e3d6f94f780521ba",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_4db88d338d.png",
+      "label": "bird",
+      "source": "20261218_234149/attempt03_c01",
+      "tile": 6,
+      "sha1": "4db88d338de0c5434cf2c959de036acc1d7d6aa9",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_5a8532c2cf.png",
+      "label": "bird",
+      "source": "20261218_233919/attempt01_c01",
+      "tile": 5,
+      "sha1": "5a8532c2cf78a7cb10a1ec6d24fc7acfa82f048c",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_8061751cbf.png",
+      "label": "bird",
+      "source": "20261218_233919/attempt02_c01",
+      "tile": 6,
+      "sha1": "8061751cbf782ea93f65c983420701c3588eeca2",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_8e96f04224.png",
+      "label": "bird",
+      "source": "20261218_233919/attempt01_c01",
+      "tile": 3,
+      "sha1": "8e96f04224e29344f5af0260aa151f7770541a63",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_96cefe3f8a.png",
+      "label": "bird",
+      "source": "20261218_234004/attempt01_c01",
+      "tile": 0,
+      "sha1": "96cefe3f8ac962b3c919bb0603a7463120bf30ea",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_992d8ceb9d.png",
+      "label": "bird",
+      "source": "20261218_234004/attempt01_c01",
+      "tile": 5,
+      "sha1": "992d8ceb9da99fbc54f9467ce195f756d961f5c9",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_a185b0cd9b.png",
+      "label": "bird",
+      "source": "20261218_234035/attempt05_c01",
+      "tile": 6,
+      "sha1": "a185b0cd9beae2f1e2403ff5a58e9561dade8b78",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_aa76236325.png",
+      "label": "bird",
+      "source": "20261218_234149/attempt02_c01",
+      "tile": 5,
+      "sha1": "aa762363253a47bf68d535eaa692aadc57982430",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_adfdd62c0a.png",
+      "label": "bird",
+      "source": "20261218_233832/attempt01",
+      "tile": 7,
+      "sha1": "adfdd62c0a28fc29cf1c60399ac3f5d68f864fd0",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_b22e2e38d6.png",
+      "label": "bird",
+      "source": "20261218_233919/attempt02_c01",
+      "tile": 3,
+      "sha1": "b22e2e38d626205e136e0667f64c627af4a22937",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_b4f3bf7bd0.png",
+      "label": "bird",
+      "source": "20261218_234004/attempt01_c01",
+      "tile": 4,
+      "sha1": "b4f3bf7bd0a7f5709859fe242a46060a8ba815b0",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_cb57fd7906.png",
+      "label": "bird",
+      "source": "20261218_234149/attempt03_c01",
+      "tile": 3,
+      "sha1": "cb57fd790603b28d5b443880869dbb1d1e7d5dbc",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_e59a5022e9.png",
+      "label": "bird",
+      "source": "20261218_233919/attempt02_c01",
+      "tile": 8,
+      "sha1": "e59a5022e950118009f9f150735c2571232fc134",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_e59fbf1703.png",
+      "label": "bird",
+      "source": "20261218_234149/attempt01_c01",
+      "tile": 0,
+      "sha1": "e59fbf1703bcaa454322be3aef54b79103daf356",
+      "size_cm": 15.0
+    },
+    {
+      "file": "bird_ec06788537.png",
+      "label": "bird",
+      "source": "20261218_234035/attempt01_c01",
+      "tile": 7,
+      "sha1": "ec067885371cf082a15f43ec10214c7b9d9258e9",
+      "size_cm": 15.0
+    },
+    {
+      "file": "game_controller_0152c75f10.png",
+      "label": "game controller",
+      "source": "20261218_233832/attempt02",
+      "tile": 6,
+      "sha1": "0152c75f10e5386c922964f6eece97ea9084bd12",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_08935d5e0f.png",
+      "label": "game controller",
+      "source": "20261218_234035/attempt03_c01",
+      "tile": 1,
+      "sha1": "08935d5e0f179b94e70cfddf0c943b2b974104f8",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_089a96e278.png",
+      "label": "game controller",
+      "source": "20261218_234035/attempt01_c01",
+      "tile": 4,
+      "sha1": "089a96e2784bc0090d504d5200d652d0c6613905",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_27b7c2e8b3.png",
+      "label": "game controller",
+      "source": "20261218_233919/attempt01_c01",
+      "tile": 8,
+      "sha1": "27b7c2e8b3ec7863c9734a52a5659ff9324dc6e9",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_302c7b3e8a.png",
+      "label": "game controller",
+      "source": "20261218_233919/attempt01_c01",
+      "tile": 4,
+      "sha1": "302c7b3e8ab919cfdf1390d35f07e518bae7d24c",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_32583af29f.png",
+      "label": "game controller",
+      "source": "20261218_234035/attempt05_c01",
+      "tile": 1,
+      "sha1": "32583af29f33cb6305fc107f85cc51d157a007f6",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_32a5b4345d.png",
+      "label": "game controller",
+      "source": "20261218_234149/attempt03_c01",
+      "tile": 0,
+      "sha1": "32a5b4345d14be21acb5d03dba39203acf5be694",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_3eda630a57.png",
+      "label": "game controller",
+      "source": "20261218_234004/attempt01_c01",
+      "tile": 3,
+      "sha1": "3eda630a574a00d6688aa049125510a78d056511",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_40f6c940f3.png",
+      "label": "game controller",
+      "source": "20261218_234035/attempt03_c01",
+      "tile": 2,
+      "sha1": "40f6c940f34ee7654765ff928b1fe834626f0595",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_4707bc0075.png",
+      "label": "game controller",
+      "source": "20261218_233832/attempt01",
+      "tile": 4,
+      "sha1": "4707bc0075167e277c3ff1e061b1cfc3655b1202",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_4a68b88833.png",
+      "label": "game controller",
+      "source": "20261218_234149/attempt03_c01",
+      "tile": 1,
+      "sha1": "4a68b888332de6599ebd348166ca92133eee5287",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_4c00899da2.png",
+      "label": "game controller",
+      "source": "20261218_234035/attempt05_c01",
+      "tile": 5,
+      "sha1": "4c00899da2b81e8bd4bba2a7de54c6518fb46547",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_4c408e8982.png",
+      "label": "game controller",
+      "source": "20261218_233919/attempt02_c01",
+      "tile": 0,
+      "sha1": "4c408e89827b3825e930602343904ebad61d2616",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_4f5ee49e17.png",
+      "label": "game controller",
+      "source": "20261218_234004/attempt01_c01",
+      "tile": 1,
+      "sha1": "4f5ee49e171ca2148641b1b7045477c22e45b408",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_5896c4616e.png",
+      "label": "game controller",
+      "source": "20261218_234035/attempt01_c01",
+      "tile": 1,
+      "sha1": "5896c4616eb41c7c2a02620ba34f694c494d05c4",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_5d1127823f.png",
+      "label": "game controller",
+      "source": "20261218_233919/attempt01_c01",
+      "tile": 2,
+      "sha1": "5d1127823fd30f3aa9ca85e86f0cad01e156b9d3",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_6953b01242.png",
+      "label": "game controller",
+      "source": "20261218_233832/attempt01",
+      "tile": 5,
+      "sha1": "6953b01242da56b5d095d07d25e17a9f0ff8ee79",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_7b6f7a0a85.png",
+      "label": "game controller",
+      "source": "20261218_233832/attempt01",
+      "tile": 8,
+      "sha1": "7b6f7a0a8553642ded822a844dda278aabb9ea41",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_81285c9dcd.png",
+      "label": "game controller",
+      "source": "20261218_234035/attempt03_c01",
+      "tile": 6,
+      "sha1": "81285c9dcde783f5b5cd219502e772e0ba068578",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_831eb8ec7f.png",
+      "label": "game controller",
+      "source": "20261218_234149/attempt03_c01",
+      "tile": 7,
+      "sha1": "831eb8ec7f33f723abf8b418b6680747a2bc69a0",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_8ebcc77d19.png",
+      "label": "game controller",
+      "source": "20261218_234149/attempt03_c01",
+      "tile": 2,
+      "sha1": "8ebcc77d190a2d1812b8feddf7d49db02776197a",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_ba75fa111d.png",
+      "label": "game controller",
+      "source": "20261218_234035/attempt03_c01",
+      "tile": 4,
+      "sha1": "ba75fa111d8de7ee582fb2db259a66b4d4471780",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_d0a64381db.png",
+      "label": "game controller",
+      "source": "20261218_234149/attempt01_c01",
+      "tile": 7,
+      "sha1": "d0a64381dbd8ff42523b3c5696cfccf3d24c63d2",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_e6779bed5d.png",
+      "label": "game controller",
+      "source": "20261218_234149/attempt02_c01",
+      "tile": 6,
+      "sha1": "e6779bed5d938256365544ea77c95860b9593188",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_e9dc6c579d.png",
+      "label": "game controller",
+      "source": "20261218_233919/attempt01_c01",
+      "tile": 7,
+      "sha1": "e9dc6c579d7a4eb742e266e8377ee74223183417",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_f2401553a4.png",
+      "label": "game controller",
+      "source": "20261218_234035/attempt03_c01",
+      "tile": 7,
+      "sha1": "f2401553a41c4bc7979e7b0a639d9fa8b774ed5a",
+      "size_cm": 16.0
+    },
+    {
+      "file": "game_controller_fded8ba136.png",
+      "label": "game controller",
+      "source": "20261218_233832/attempt02",
+      "tile": 7,
+      "sha1": "fded8ba13658156c1106bcf9921af0218debd4d2",
+      "size_cm": 16.0
+    },
+    {
+      "file": "smartphone_082d13b8da.png",
+      "label": "smartphone",
+      "source": "20261218_234035/attempt05_c01",
+      "tile": 0,
+      "sha1": "082d13b8daf98cb3860553b7fdabe36f7a0267fd",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_1a5cc458fd.png",
+      "label": "smartphone",
+      "source": "20261218_233832/attempt02",
+      "tile": 2,
+      "sha1": "1a5cc458fd4428e40285064bbec4c56ea1be2275",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_1f8942a7a7.png",
+      "label": "smartphone",
+      "source": "20261218_233919/attempt02_c01",
+      "tile": 2,
+      "sha1": "1f8942a7a746d9d754bda1c19ac1d32ab0e5b86b",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_31018bb5ba.png",
+      "label": "smartphone",
+      "source": "20261218_234149/attempt01_c01",
+      "tile": 4,
+      "sha1": "31018bb5ba134edc43e4bd826d404107876554d0",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_31d9285f61.png",
+      "label": "smartphone",
+      "source": "20261218_233832/attempt01",
+      "tile": 1,
+      "sha1": "31d9285f610800c8d9db82420b7d3d4815618a9b",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_572a205f80.png",
+      "label": "smartphone",
+      "source": "20261218_234035/attempt05_c01",
+      "tile": 3,
+      "sha1": "572a205f80536e3cf4d8dec97aca911f8772fb7e",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_606ba23e07.png",
+      "label": "smartphone",
+      "source": "20261218_234149/attempt02_c01",
+      "tile": 8,
+      "sha1": "606ba23e0757884b3c1e249994135645336c78a5",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_6351756172.png",
+      "label": "smartphone",
+      "source": "20261218_234035/attempt01_c01",
+      "tile": 5,
+      "sha1": "63517561721cef41b51ed3f7ee4eaab2a934a3f0",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_67394b24a2.png",
+      "label": "smartphone",
+      "source": "20261218_234035/attempt05_c01",
+      "tile": 2,
+      "sha1": "67394b24a2b5a38fb3e01f6ee5e09d5f8c55985d",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_6aa8b94522.png",
+      "label": "smartphone",
+      "source": "20261218_234035/attempt03_c01",
+      "tile": 0,
+      "sha1": "6aa8b94522dadd1fb46ed164a69539d642a11a6d",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_73cdccd802.png",
+      "label": "smartphone",
+      "source": "20261218_234149/attempt02_c01",
+      "tile": 2,
+      "sha1": "73cdccd802ce90f0cd8c6f9bed7e57b21c43be87",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_7938c1588b.png",
+      "label": "smartphone",
+      "source": "20261218_234035/attempt01_c01",
+      "tile": 8,
+      "sha1": "7938c1588b9a69903f839bfc086f790ba17d3452",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_831fb2cf5d.png",
+      "label": "smartphone",
+      "source": "20261218_233832/attempt02",
+      "tile": 1,
+      "sha1": "831fb2cf5d07bf7351672afa49f650c1c5fa0c2f",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_856c448686.png",
+      "label": "smartphone",
+      "source": "20261218_234149/attempt01_c01",
+      "tile": 1,
+      "sha1": "856c4486867ac4095a9401ea1bda125c1f4b743d",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_864d49116a.png",
+      "label": "smartphone",
+      "source": "20261218_234035/attempt01_c01",
+      "tile": 6,
+      "sha1": "864d49116ae991c5945ff9551e32e2a7c6f24d0a",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_b21252e067.png",
+      "label": "smartphone",
+      "source": "20261218_233919/attempt01_c01",
+      "tile": 6,
+      "sha1": "b21252e0672f04c1ea7f06d2a32744858238d6e6",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_c99245c976.png",
+      "label": "smartphone",
+      "source": "20261218_233832/attempt01",
+      "tile": 6,
+      "sha1": "c99245c9768a6b2c9bf2c40bf75c9be9e03573eb",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_d6976de52e.png",
+      "label": "smartphone",
+      "source": "20261218_233919/attempt02_c01",
+      "tile": 5,
+      "sha1": "d6976de52eac05a4990a428bcac77227ab44bbce",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_d6d2efad19.png",
+      "label": "smartphone",
+      "source": "20261218_233832/attempt01",
+      "tile": 0,
+      "sha1": "d6d2efad195311028f3cba7a28fbb18084164f56",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_de66c2215b.png",
+      "label": "smartphone",
+      "source": "20261218_234149/attempt02_c01",
+      "tile": 0,
+      "sha1": "de66c2215b381b3114b5307c4b14b5aeba28bfe1",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_e397856da5.png",
+      "label": "smartphone",
+      "source": "20261218_233832/attempt02",
+      "tile": 5,
+      "sha1": "e397856da5ead04c9773a63a94eb05feb363adfd",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_e8b27ef152.png",
+      "label": "smartphone",
+      "source": "20261218_233919/attempt02_c01",
+      "tile": 4,
+      "sha1": "e8b27ef152506c4e8c998f400a4c2ab9aa4f9d15",
+      "size_cm": 15.0
+    },
+    {
+      "file": "smartphone_ee01e4d4db.png",
+      "label": "smartphone",
+      "source": "20261218_234149/attempt02_c01",
+      "tile": 3,
+      "sha1": "ee01e4d4db0f3ea0b3832dc40acb145858fb7220",
+      "size_cm": 15.0
+    },
+    {
+      "file": "surfboard_02567ca157.png",
+      "label": "surfboard",
+      "source": "20261218_233832/attempt02",
+      "tile": 0,
+      "sha1": "02567ca157108f37f3b0d29f7e1a14c30b7e889e",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_05547c7f6a.png",
+      "label": "surfboard",
+      "source": "20261218_234035/attempt01_c01",
+      "tile": 0,
+      "sha1": "05547c7f6a995a038ba20780e36d1dd50979c548",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_1fe789dba0.png",
+      "label": "surfboard",
+      "source": "20261218_234149/attempt01_c01",
+      "tile": 2,
+      "sha1": "1fe789dba004b559c910fe86c71b2560325f08cc",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_262606eae2.png",
+      "label": "surfboard",
+      "source": "20261218_234149/attempt01_c01",
+      "tile": 3,
+      "sha1": "262606eae2b0af617096907e94fd4b623244e9bf",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_282153069a.png",
+      "label": "surfboard",
+      "source": "20261218_234004/attempt01_c01",
+      "tile": 6,
+      "sha1": "282153069a4b1498e8e69dbafaf4dc94ca014922",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_327365a451.png",
+      "label": "surfboard",
+      "source": "20261218_234149/attempt02_c01",
+      "tile": 1,
+      "sha1": "327365a4510193e33cb3167ad8c2bc61b76c1f3d",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_3a49113e0a.png",
+      "label": "surfboard",
+      "source": "20261218_234004/attempt01_c01",
+      "tile": 2,
+      "sha1": "3a49113e0aab48676332f0563fe71f6e9b33d64c",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_3ca504ecba.png",
+      "label": "surfboard",
+      "source": "20261218_234149/attempt02_c01",
+      "tile": 7,
+      "sha1": "3ca504ecba81475b555d90b0ea8db9461aeb92f9",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_454648d231.png",
+      "label": "surfboard",
+      "source": "20261218_234035/attempt01_c01",
+      "tile": 3,
+      "sha1": "454648d231bdb2898c481fdd6cd4e6ad5095e4bc",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_7eb06b9f42.png",
+      "label": "surfboard",
+      "source": "20261218_234035/attempt01_c01",
+      "tile": 2,
+      "sha1": "7eb06b9f42fefc8d82c4665b8c6c1c86b18de064",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_84f1dc5bcb.png",
+      "label": "surfboard",
+      "source": "20261218_234149/attempt03_c01",
+      "tile": 8,
+      "sha1": "84f1dc5bcbf6846f782023020868fb8a8c3eae17",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_89b7fe9957.png",
+      "label": "surfboard",
+      "source": "20261218_233919/attempt01_c01",
+      "tile": 0,
+      "sha1": "89b7fe99571eef4ab91d0695a130fa52df8f44eb",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_8d7fd36726.png",
+      "label": "surfboard",
+      "source": "20261218_234149/attempt03_c01",
+      "tile": 5,
+      "sha1": "8d7fd367262bb71b5890903fde0ce55200cb6f0a",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_94cb4827e2.png",
+      "label": "surfboard",
+      "source": "20261218_233919/attempt02_c01",
+      "tile": 1,
+      "sha1": "94cb4827e2a70475dea074496950e390ae6f97ec",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_a1e96aeda8.png",
+      "label": "surfboard",
+      "source": "20261218_234035/attempt03_c01",
+      "tile": 3,
+      "sha1": "a1e96aeda854ec832fb1ef2944ae6b45e94b0f1d",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_a90955960f.png",
+      "label": "surfboard",
+      "source": "20261218_233832/attempt01",
+      "tile": 2,
+      "sha1": "a90955960f1f0d7a33ee3d205263c49b17d03dd0",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_ac898f7572.png",
+      "label": "surfboard",
+      "source": "20261218_233832/attempt01",
+      "tile": 3,
+      "sha1": "ac898f7572eae2207cc25b30243eb5304eca720d",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_b5dee22b63.png",
+      "label": "surfboard",
+      "source": "20261218_234149/attempt01_c01",
+      "tile": 8,
+      "sha1": "b5dee22b63779f06b3a8edf1bac3430c89843789",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_b6978f5c3e.png",
+      "label": "surfboard",
+      "source": "20261218_234035/attempt05_c01",
+      "tile": 4,
+      "sha1": "b6978f5c3e88e8b7af249badfdc88f844fa68bd7",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_b85068099c.png",
+      "label": "surfboard",
+      "source": "20261218_234035/attempt03_c01",
+      "tile": 8,
+      "sha1": "b85068099c781cbadbbd8a4d196688e69296d027",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_cac4a68d6b.png",
+      "label": "surfboard",
+      "source": "20261218_233919/attempt01_c01",
+      "tile": 1,
+      "sha1": "cac4a68d6b2cfa75d588aed08a219315bba50ccd",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_ccb0255df5.png",
+      "label": "surfboard",
+      "source": "20261218_233832/attempt02",
+      "tile": 8,
+      "sha1": "ccb0255df5394cff3fafc35dd9b7a7c9b1c456bc",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_d89a9d13a3.png",
+      "label": "surfboard",
+      "source": "20261218_233919/attempt02_c01",
+      "tile": 7,
+      "sha1": "d89a9d13a364a086b120844dcd4cf45267145fba",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_ed781aa249.png",
+      "label": "surfboard",
+      "source": "20261218_234035/attempt05_c01",
+      "tile": 8,
+      "sha1": "ed781aa24976c9d3aeadb9aa2096b6903c2ae586",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_f0e30da792.png",
+      "label": "surfboard",
+      "source": "20261218_234149/attempt03_c01",
+      "tile": 4,
+      "sha1": "f0e30da79229cbd575629d81266d8e7dd8a36a29",
+      "size_cm": 200.0
+    },
+    {
+      "file": "surfboard_f5ba463ff7.png",
+      "label": "surfboard",
+      "source": "20261218_234035/attempt03_c01",
+      "tile": 5,
+      "sha1": "f5ba463ff70a4ce7e8c194b4e1ce0b0bc9154fb0",
+      "size_cm": 200.0
+    }
+  ]
+}

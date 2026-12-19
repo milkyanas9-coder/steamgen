@@ -1,0 +1,181 @@
+{
+  "multiclass": {
+    "val_top1": 0.9861173645505028,
+    "test_top1": 0.9867999389592553,
+    "seed_val_top1": [
+      0.9862674474716187,
+      0.986042320728302,
+      0.9861173629760742
+    ],
+    "test_per_class": {
+      "chicken": 0.0,
+      "computer keyboard": 0.0,
+      "hedgehog": 0.0,
+      "parrot": 0.0,
+      "raven": 0.0,
+      "sea lion": 0.0,
+      "tv monitor": 0.0,
+      "octopus": 0.3333333333333333,
+      "owl": 0.5,
+      "strawberries": 0.5,
+      "penguin": 0.6,
+      "crow": 0.75,
+      "mouse": 0.75,
+      "piano": 0.75,
+      "guitar": 0.7666666666666667,
+      "raccoon": 0.7777777777777778,
+      "lemon": 0.7804878048780488,
+      "animal": 0.8699551569506726,
+      "main course": 0.8947368421052632,
+      "banana in a basket": 0.896551724137931,
+      "cat": 0.9,
+      "robot": 0.9285714285714286,
+      "violin": 0.9285714285714286,
+      "smartwatch": 0.9333333333333333,
+      "something you can eat": 0.9333333333333333,
+      "apple": 0.9364406779661016,
+      "meerkat": 0.9393939393939394,
+      "light bulb": 0.9523809523809523,
+      "zebra": 0.9523809523809523,
+      "something you can drink": 0.9642857142857143,
+      "tree": 0.9818181818181818,
+      "electric scooter": 0.9836065573770492,
+      "dolphin": 0.9848484848484849,
+      "largest animal": 0.991304347826087,
+      "airplane": 0.9925311203319502,
+      "train": 0.9943273905996759,
+      "boat": 0.9956076134699854,
+      "seaplane": 0.9958471760797342,
+      "truck": 0.9984996249062266,
+      "bicycle": 0.9992424242424243,
+      "bus": 0.9992852037169406,
+      "motorcycle": 0.9993425378040762,
+      "alpaca": 1.0,
+      "animal statue": 1.0,
+      "animal wearing glasses": 1.0,
+      "axolotl": 1.0,
+      "bat": 1.0,
+      "bed": 1.0,
+      "beverage": 1.0,
+      "bird": 1.0,
+      "bonsai tree": 1.0,
+      "building": 1.0,
+      "camera": 1.0,
+      "capybara": 1.0,
+      "car": 1.0,
+      "chess piece": 1.0,
+      "cow": 1.0,
+      "crumpled paper ball": 1.0,
+      "diamond bracelet": 1.0,
+      "dog": 1.0,
+      "drum": 1.0,
+      "duck": 1.0,
+      "electronic device": 1.0,
+      "elephant": 1.0,
+      "flower": 1.0,
+      "food": 1.0,
+      "fox": 1.0,
+      "fresh fruit": 1.0,
+      "fruit": 1.0,
+      "gaming tool or accessory": 1.0,
+      "giraffe": 1.0,
+      "goose": 1.0,
+      "hat": 1.0,
+      "helicopter": 1.0,
+      "keyboard": 1.0,
+      "koala": 1.0,
+      "laptop": 1.0,
+      "musical instrument": 1.0,
+      "nesting doll": 1.0,
+      "pencil": 1.0,
+      "plant": 1.0,
+      "rabbit": 1.0,
+      "rooster": 1.0,
+      "shark": 1.0,
+      "toy": 1.0,
+      "treadmill": 1.0,
+      "trumpet": 1.0,
+      "turtle": 1.0,
+      "wardrobe": 1.0
+    }
+  },
+  "pair": {
+    "val_balanced": {
+      "auc": 0.998308456401466,
+      "threshold": 0.9199999999999999,
+      "precision": 0.9773282951767059,
+      "recall": 0.989869428185502,
+      "f1": 0.9835588860306453
+    },
+    "val_hard": {
+      "auc": 0.9997746762745625,
+      "threshold": 0.26999999999999996,
+      "precision": 0.997743851996691,
+      "recall": 0.9955725649107009,
+      "f1": 0.9966570258798784
+    }
+  },
+  "board": {
+    "random": {
+      "boards": 1200,
+      "top1": 0.9966666666666667,
+      "margin_mean": 0.9697029455873417,
+      "margin_p10": 0.9836522400379181
+    },
+    "hard": {
+      "boards": 1200,
+      "top1": 0.9891666666666666,
+      "margin_mean": 0.9401101431373778,
+      "margin_p10": 0.9423392593860627
+    },
+    "mixed": {
+      "boards": 1200,
+      "top1": 0.99,
+      "margin_mean": 0.9443517015262235,
+      "margin_p10": 0.9528294444084168
+    }
+  },
+  "ensemble": {
+    "coef": [
+      0.2881447970867157,
+      1.2289830446243286,
+      6.46942138671875
+    ],
+    "intercept": -5.0303754806518555,
+    "zs_coef": [
+      0.43871691823005676,
+      13.3362398147583
+    ],
+    "zs_intercept": -3.8071861267089844
+  },
+  "train": {
+    "pairs": 501244,
+    "hard_k": 10,
+    "epochs_mc": 40,
+    "epochs_pair": 14,
+    "seed": 17
+  },
+  "baseline": {
+    "test_top1": 0.9785594384251488,
+    "board": {
+      "random": {
+        "boards": 1200,
+        "top1": 0.9983333333333333,
+        "margin_mean": 0.9550231588827834,
+        "margin_p10": 0.9286939978599549
+      },
+      "hard": {
+        "boards": 1200,
+        "top1": 0.9833333333333333,
+        "margin_mean": 0.8952502022231541,
+        "margin_p10": 0.519009405374527
+      },
+      "mixed": {
+        "boards": 1200,
+        "top1": 0.99,
+        "margin_mean": 0.8987857771168153,
+        "margin_p10": 0.5735503852367402
+      }
+    }
+  }
+}

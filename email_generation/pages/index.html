@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Webmail</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <!-- Setup / login gate -->
+  <section id="gate" class="gate">
+    <form id="gate-form" class="card">
+      <h1>Webmail</h1>
+      <p class="muted">Point the inbox at your deployed Worker, then paste the API token.</p>
+
+      <label>Worker URL
+        <input id="in-base" name="base" type="url" placeholder="https://webmail-api.<subdomain>.workers.dev" required />
+      </label>
+
+      <label>API token
+        <input id="in-token" name="token" type="password" placeholder="API_TOKEN secret" required />
+      </label>
+
+      <button type="submit" class="primary">Open inbox</button>
+      <p id="gate-error" class="error" hidden></p>
+    </form>
+  </section>
+
+  <!-- App -->
+  <section id="app" class="app" hidden>
+    <aside class="sidebar">
+      <div class="brand">Webmail</div>
+      <nav>
+        <button data-folder="inbox" class="nav active">Inbox <span id="count-inbox" class="pill"></span></button>
+        <button data-folder="starred" class="nav">Starred</button>
+        <button data-folder="trash" class="nav">Trash <span id="count-trash" class="pill"></span></button>
+      </nav>
+      <button id="btn-signout" class="link">Disconnect</button>
+    </aside>
+
+    <main class="list">
+      <header class="toolbar">
+        <input id="search" type="search" placeholder="Search subject, sender, preview…" />
+        <button id="btn-refresh" class="ghost" title="Refresh">⟳</button>
+      </header>
+      <div id="messages" class="messages"></div>
+      <p id="list-empty" class="muted empty" hidden>Nothing here yet.</p>
+    </main>
+
+    <article class="reader" id="reader">
+      <p class="muted empty">Select a message to read.</p>
+    </article>
+  </section>
+
+  <script src="./app.js" type="module"></script>
+</body>
+</html>

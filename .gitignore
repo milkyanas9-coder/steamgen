@@ -1,0 +1,51 @@
+# Python / tooling
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+uv.lock
+.coverage
+htmlcov/
+
+# Secrets / local auth state (never commit)
+.env
+.env.*
+*.pem
+*.key
+email_generation/node_modules/
+email_generation/.dev.vars
+email_generation/.wrangler/
+
+# Model checkpoints (large; re-download or restore from backup)
+/weights/*.pt
+/weights/clip/
+/*.pt
+
+# Datasets (regenerable from public sources)
+data/raw/
+data/processed/
+
+# Run outputs and captures (evidence lives in backups, not git).
+# Only small prototype assets and the current probe are tracked.
+artifacts/*
+!artifacts/README.md
+!artifacts/icon_prototypes/
+!artifacts/riot_prototypes/
+!artifacts/riot_grid_prototypes/
+!artifacts/models/
+artifacts/models/*
+!artifacts/models/probe.pt
+!artifacts/models/metrics.json
+
+# Heavy/experimental files
+*.onnx
+*.npy
+*.npz
+*.parquet
+
+# Legacy reports
+reports/*.png
+reports/*.json
+
+# Python packaging metadata
+*.egg-info/

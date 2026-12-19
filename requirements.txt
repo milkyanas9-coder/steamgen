@@ -1,0 +1,9 @@
+# Optional lower-risk browser stack (undetected Chrome + Selenium).
+# Install after the project itself:
+#   uv pip install --python .venv\Scripts\python.exe -e .
+#   .venv\Scripts\python.exe -m pip install -r requirements.txt
+selenium==4.15.2
+undetected-chromedriver==3.5.4
+requests==2.31.0
+beautifulsoup4==4.12.2
+python-dotenv==1.0.0

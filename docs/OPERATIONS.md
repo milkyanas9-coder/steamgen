@@ -1,0 +1,268 @@
+# Operations: live Steam runbook
+
+This is the operator guide for the live Steam client path. It assumes the
+Steam client exposes CDP at `http://127.0.0.1:8080`.
+
+## Safety rules (non-negotiable)
+
+1. **Never activate or focus the Steam window.** The flow uses CDP only and
+   an SW_SHOWNOACTIVATE window move. No OS-level mouse/keyboard input.
+2. **Do not run `CHALLENGE_HOOK_JS`, `DRAG_HOOK_JS`, or canvas patches on
+   Steam.** They are for the public demo only.
+3. **One submission per solved token.** Re-runs need operator approval; if
+   Steam starts throttling or returns an error, back off instead of retrying.
+4. **Never submit while the operator is in a game/match.** No exceptions.
+5. **Refresh the token/gid immediately before submitting.** Tokens are
+   single-use and short-lived.
+6. **Stop on `success:101`.** Ask before trying a plus-alias or a different
+   network.
+7. **On captcha refresh, reload the page** instead of `RefreshCaptcha()`.
+8. Treat hCaptcha's **“Please try again”** as an intermediate state, not a
+   failure. Success is a token.
+
+---
+
+## Prerequisites
+
+- Steam client running with the signup window open at
+  `https://store.steampowered.com/join/`.
+- Remote debugging reachable:
+  `Invoke-RestMethod http://127.0.0.1:8080/json/version`.
+- GPU for SAM/CLIP; the point solver warms CLIP once per process.
+- `.venv` installed (`uv pip install -e .`).
+- For email verification: Brave with CDP on `127.0.0.1:9223`, logged into
+  the Gmail account. The in-app browser is rejected by Google.
+
+---
+
+## Signup email (DuckDuckGo aliases)
+
+Set a DuckDuckGo Email Protection bearer token and every run uses a fresh
+`@duck.com` address:
+
+```powershell
+$env:DDG_EMAIL_TOKEN = "..."   # Email Protection -> Autofill -> Network -> addresses
+.venv\Scripts\python.exe scripts\live\steam_join.py --allow-drag
+```
+
+- `--email someone@example.com` pins an address; `--no-duck` falls back to
+  the built-in `EMAIL` even when the token is set; `--duck` forces an alias.
+- `python scripts/live/new_duck_alias.py --count 3 --note "steam"` creates
+  aliases without starting a signup.
+- Every alias is recorded in `artifacts/emails/duck_aliases.json` and updated
+  with the submission `sessionid`, so the verification mail can be matched.
+- Aliases forward to the DuckDuckGo account's inbox (the Gmail account used
+  for verification), so the rest of the flow is unchanged.
+- An overused bearer token can make DuckDuckGo serve the same address for a
+  while; the client retries a few times and the ledger shows duplicates.
+- Set `DDG_EMAIL_TOKEN_FILE` to a file path instead of the variable if you
+  prefer (keeps the token out of shell history); `DDG_EMAIL_TOKEN` wins
+  when both are present.
+- The token is never logged or written to the repository.
+
+## Dry run: solve without submitting
+
+```powershell
+.venv\Scripts\python.exe scripts\live\steam_join.py
+```
+
+What it does:
+
+1. Re-uploads/reloads the join page and fills email, re-enter email, age
+   checkbox, country (`MA`).
+2. Clicks the hCaptcha checkbox.
+3. If no challenge appears but a token does, saves it (passive pass).
+4. Point board (`box.w >= 470`): captures the strip, solves with
+   `analyze_point_board`, clicks picks, presses Next/Verify, polls.
+5. Writes a fresh token to
+   `artifacts/runs/steam_client_probe/last_token.json`.
+6. **Does not submit** unless `--submit` is passed.
+
+Instrument-grid branch: if the prompt is “instruments that have strings”, it
+captures the 9 tiles, scores them with `ClipStrings`, clicks the selection and
+presses Verify.
+
+If the served task is unsupported (e.g. drag), the run exits without
+submitting; reload for a fresh challenge.
+
+---
+
+## Submission
+
+```powershell
+.venv\Scripts\python.exe scripts\live\steam_join.py --submit
+```
+
+Before the POST, the flow re-reads the token and gid from the page and refuses
+if the token is stale (>90 s) or does not match the saved one. It then clicks
+`#createAccountButton` once and captures the `/join/ajaxverifyemail` response.
+
+Expected success:
+
+```json
+{"success": 1, "sessionid": "2629903183197293976"}
+```
+
+The `sessionid` is the `creationid` used in the verification link.
+
+Observed on 2026-12-12 03:06 (electricity board, foreground untouched):
+
+```json
+{"status": 200, "body": "{\"success\":1,\"sessionid\":\"5174049742754460826\",\"details\":\"\"}"}
+```
+
+The page then shows **"Verify Your Email" / "Waiting for you to verify..."**; it does
+not poll itself forward, so the emailed link is still required. No fixed cooldown is enforced; back off if Steam starts throttling.
+
+### Reading the result code
+
+`submit_or_save` writes `artifacts/runs/steam_client_probe/submit_verdict.json`
+with a human-readable `hint` and exits **10** when the POST is not accepted
+(exit 0 only for `success:1`, exit 8 for a stale token). Steam's own codes:
+
+| `success` | Meaning | What to do |
+| --- | --- | --- |
+| `1` | accepted, `sessionid` issued | verify the email |
+| `13` | invalid email address | fix the address |
+| `17` | disposable email / provider not allowed | change the mail host |
+| `84` | rate limited (`k_EResultRateLimitExceeded`) | wait, then retry |
+
+`13`/`17` come from the server's address check; `84` is a throttle and says
+nothing about the domain. `joinsteam.js` maps `17` to the visible
+"disposable email" error, so a throttled run only ever shows the generic
+"There was a problem creating your Steam account, please try again later."
+
+### mail.tm feasibility test (2026-12-12, inconclusive)
+
+`userf3bf5f97@euploading.com` was generated and filled, the jigsaw solved, and
+the form submitted once: result was `success:84` (rate limit), no mail arrived,
+and no account was created. This does **not** prove or disprove mail.tm: Steam
+throttled the request before judging the domain. Retry later for a `13`/`17`
+or a real `1`; mail.tm stays a feasibility test only (ephemeral inboxes are
+unsuitable for long-term Steam Guard).
+
+## Email verification
+
+1. Open Gmail over Brave CDP (port 9223).
+2. Search for the Steam verification email (6:36 PM in the recorded run).
+3. Open the link; it contains `creationid=<sessionid>`.
+4. Do **not** rely on the lost “previous window” poller. Go directly to:
+
+```
+https://store.steampowered.com/join/completesignup?creationid=<sessionid>
+```
+
+5. Fill the account name/password and submit.
+
+Expected: `{"bSuccess":true,"bInSteamClient":true,"eresult":1}` and the
+“New Account Created Successfully” dialog.
+
+## Finalize / record
+
+The flow saves:
+
+| file | contents |
+|---|---|
+| `last_token.json` | token, gid, prompt, pages, age |
+| `submit_result.json` | click rect, HTTP status, ajaxverifyemail body |
+| `auto_status.json` | last phase/status |
+| `auto_solver.log` | timestamped run history |
+| `account_credentials.json` | account name, password, email, SteamID64 |
+| `account_result.json` | sanitized success/eresult/page state/SteamID |
+| `account_created.png` | “New Account Created Successfully” proof |
+
+---
+
+## Recorded account (2026-12-11)
+
+| field | value |
+|---|---|
+| account name | `samanzasamanzo` |
+| email | `samanzasamanzo@gmail.com` |
+| SteamID64 | `76561198591119220` |
+| created | 2026-12-11 19:46:53 |
+| password | in `artifacts/runs/steam_client_probe/account_credentials.json` |
+
+Change the password on first interactive login.
+
+---
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| `CDP endpoint unavailable` | Steam launched without `--remote-debugging-port=8080` |
+| `join target missing` | signup page not open, or already on completesignup |
+| `checkbox iframe missing` | page not fully loaded; reload |
+| `no_prompt` / `point_unsupported` | challenge is a new/unsupported family |
+| `no_token` after Verify | wrong picks or expired board; reload |
+| `101` from Steam | stop; ask before alias/network changes |
+| Gmail link opens wrong tab | open `completesignup?creationid=...` directly |
+
+Useful probes (read-only):
+
+```powershell
+.venv\Scripts\python.exe -m steamgen targets
+.venv\Scripts\python.exe -m steamgen point --board <png> --prompt "<prompt>"
+```
+
+---
+
+## Riot sign-in (hCaptcha)
+
+Riot's sign-in page (`authenticate.riotgames.com`) uses an invisible hCaptcha
+from sitekey `019f1553-3845-481c-a6f5-5a60ccf6d830`.  **Login only — never
+create Riot accounts.**  Credentials are read from the environment and are
+never written to artifacts or logs:
+
+```powershell
+$env:RIOT_USER = "..."; $env:RIOT_PASS = "..."
+.venv\Scripts\python.exe scripts\live\riot_solve.py            # capture-only plan (default)
+.venv\Scripts\python.exe scripts\live\riot_solve.py --submit   # ONLY with operator approval
+```
+
+Options: `--headed`, `--timeout <s>` (challenge/login wait, default 20),
+`--max-pages <n>` (canvas pages when submitting, default 3), `--out <dir>`.
+The runner launches the installed system Chrome headless via Playwright
+(`ignore_default_args=["--enable-automation"]`), fills the login form, clicks
+`btn-signin-submit` once and waits for the `frame=challenge` iframe.
+
+- **Capture-only (default):** classifies the board (`size_grid` or
+  `animal_scene`), runs the matching solver and writes the plan.  It clicks
+  no tiles, no canvas points and no Verify/Next/Skip.  An unsolved or
+  unsupported board exits without touching the page, and an unsolved
+  challenge does not reach `/api/v1/login`, so no login attempts are spent.
+- **`--submit`:** allowed only after explicit approval and at most one
+  challenge attempt per run.  Grid: clicks selected `.task` tiles, waits for
+  Skip→Verify/Next, clicks the primary button once.  Animal: clicks mapped
+  canvas points, clicks Next for each `page X of Y`, solves the fresh canvas,
+  then Verify on the last page.  Never clicks Skip.  After Verify it polls
+  for a real `h-captcha-response` token (length ≥ 100) and reports only the
+  `/api/v1/login` status/redirect (no token/cookie values).
+
+Artifacts per run in `artifacts/runs/riot_solve/<stamp>/`: `page.png`,
+`frame.png`, `board.json`, `analysis.json` (when solved), `plan.json`,
+`result.json`, `summary.json`; animal boards also save `canvas.png`.
+
+Exit codes: `0` plan ready / passed, `1` error or failed submit, `2` missing
+credentials, `3` unsupported family, `4` solver unavailable, `5` solver
+returned no targets, `6` no challenge frame.
+
+Prototype banks (loaded lazily by the solvers): `artifacts/riot_prototypes/`
+(animal stickers, rebuilt by `scripts/research/riot_build_prototypes.py`) and
+`artifacts/riot_grid_prototypes/` (grid objects, rebuilt by
+`scripts/research/riot_build_grid_prototypes.py`).  Family details and replay
+scripts are in `docs/CHALLENGE_TYPES.md` §9.  Live status 2026-12-19: one
+capture-only run detected `size_grid` with 9 tiles + reference and made **0
+clicks**; a real `--submit` run is still pending operator approval.
+
+---
+
+## Before a long development session
+
+```powershell
+# Make sure the working tree is backed up (example destination).
+robocopy . "F:\my projects\steamgen_progress_$(Get-Date -Format yyyyMMdd_HHmm)" `
+    /E /COPY:DAT /DCOPY:T /R:1 /W:1 /MT:16 /NFL /NDL /NP `
+    /XD .venv data artifacts\profiles artifacts\collected
+```

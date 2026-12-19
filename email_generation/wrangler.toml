@@ -1,0 +1,25 @@
+name = "webmail-api"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# Created with: npx wrangler d1 create webmail
+# Paste the returned database_id below.
+[[d1_databases]]
+binding = "DB"
+database_name = "webmail"
+database_id = "a95e0ef0-f818-4735-b9ef-0b94cf80ac2c"
+
+[vars]
+# Comma-separated list of origins allowed to call the API.
+# Set this to your Pages URL once the project exists, e.g. https://webmail.pages.dev
+ALLOWED_ORIGIN = "https://webmail-ac9.pages.dev"
+
+# Stopgap inbox (Guerrilla Mail) while no custom domain is delegated yet.
+GM_USER = "grokaala"
+
+# Optional: forward a copy of every inbound message to a real mailbox.
+# Requires Email Routing "Addresses" permission. Leave unset to disable.
+# FORWARD_TO = "you@example.com"
+
+[triggers]
+crons = ["* * * * *"]

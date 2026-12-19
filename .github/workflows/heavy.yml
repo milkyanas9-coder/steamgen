@@ -1,0 +1,173 @@
+name: Heavy jobs (manual)
+
+# Offload CPU-heavy experiments and training to GitHub-hosted runners so the
+# local PC stays free.  Trigger from the Actions tab or with:
+#
+#   gh workflow run heavy.yml -f task=oddrow-stress -f cases=12
+#   gh workflow run heavy.yml -f task=oddrow-boards
+#   gh workflow run heavy.yml -f task=train-probe -f seed=17
+#   gh workflow run heavy.yml -f task=train-probe-v2 -f epochs=50 -f pair_epochs=14
+#   gh workflow run heavy.yml -f task=pytest
+#   gh workflow run heavy.yml -f task=custom -f custom_command="python -m pytest tests/test_odd_row.py -q"
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "Job to run on the GitHub-hosted runner"
+        type: choice
+        default: oddrow-stress
+        options:
+          - oddrow-stress
+          - oddrow-boards
+          - train-probe
+          - train-probe-v2
+          - pytest
+          - custom
+      cases:
+        description: "oddrow-stress: synthetic odd-row boards"
+        type: string
+        default: "10"
+      hard:
+        description: "oddrow-stress: how many of the boards use one-block hard variants"
+        type: string
+        default: "3"
+      negatives:
+        description: "oddrow-stress: no-odd-row negative boards (should fail closed)"
+        type: string
+        default: "2"
+      seed:
+        description: "Random seed (oddrow-stress / training)"
+        type: string
+        default: "20261219"
+      epochs:
+        description: "train-probe-v2: multiclass epochs"
+        type: string
+        default: "50"
+      pair_epochs:
+        description: "train-probe-v2: pair epochs"
+        type: string
+        default: "14"
+      custom_command:
+        description: "custom: shell command to run in the repository root"
+        type: string
+        default: "python -m pytest tests/test_odd_row.py -q"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: heavy-${{ inputs.task }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  heavy:
+    name: "Heavy: ${{ inputs.task }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      MPLBACKEND: Agg
+      PYTHONIOENCODING: utf-8
+      TASK: ${{ inputs.task }}
+      CASES: ${{ inputs.cases }}
+      HARD: ${{ inputs.hard }}
+      NEGATIVES: ${{ inputs.negatives }}
+      SEED: ${{ inputs.seed }}
+      EPOCHS: ${{ inputs.epochs }}
+      PAIR_EPOCHS: ${{ inputs.pair_epochs }}
+      CUSTOM_COMMAND: ${{ inputs.custom_command }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+
+      - name: Install Python dependencies (CPU PyTorch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -e .
+          python -c "import torch, cv2, numpy; print('torch', torch.__version__, 'cv2', cv2.__version__, 'numpy', numpy.__version__)"
+
+      # ---- odd-row stress harness (runs full solver on synthetic + captures) ----
+      - name: Run odd-row stress harness
+        if: ${{ inputs.task == 'oddrow-stress' }}
+        run: |
+          mkdir -p artifacts/heavy
+          python scripts/research/oddrow_stress.py \
+            --cases "$CASES" --hard "$HARD" --negatives "$NEGATIVES" \
+            --seed "$SEED" --out artifacts/heavy/oddrow_stress \
+            | tee artifacts/heavy/oddrow_stress.log
+
+      # ---- captured-board regression only --------------------------------------
+      - name: Run captured odd-row board tests
+        if: ${{ inputs.task == 'oddrow-boards' }}
+        env:
+          STEAMGEN_RUN_ODD_ROW: "1"
+        run: pytest -q tests/test_odd_row.py
+
+      # ---- probe training -------------------------------------------------------
+      - name: Download training embeddings release asset
+        if: ${{ inputs.task == 'train-probe' || inputs.task == 'train-probe-v2' }}
+        run: |
+          mkdir -p /tmp/steamgen-data artifacts/embeddings/clip_vitb32
+          gh release download data-v1 \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "clip-vitb32-embeddings.zip" \
+            --dir /tmp/steamgen-data --clobber
+          unzip -q -o /tmp/steamgen-data/clip-vitb32-embeddings.zip \
+            -d artifacts/embeddings/clip_vitb32
+          ls -lh artifacts/embeddings/clip_vitb32
+
+      - name: Train probe v1 (CPU)
+        if: ${{ inputs.task == 'train-probe' }}
+        run: |
+          mkdir -p artifacts/heavy
+          python scripts/train/train_probe.py \
+            --emb artifacts/embeddings/clip_vitb32 \
+            --out artifacts/models --seed "$SEED" \
+            | tee artifacts/heavy/train_probe.log
+
+      - name: Train probe v2 (CPU)
+        if: ${{ inputs.task == 'train-probe-v2' }}
+        run: |
+          mkdir -p artifacts/heavy
+          python scripts/train/train_probe2.py \
+            --emb artifacts/embeddings/clip_vitb32 \
+            --out artifacts/models --seed "$SEED" \
+            --epochs "$EPOCHS" --pair-epochs "$PAIR_EPOCHS" \
+            | tee artifacts/heavy/train_probe2.log
+
+      # ---- full test suite / custom command -------------------------------------
+      - name: Run full test suite
+        if: ${{ inputs.task == 'pytest' }}
+        run: pytest -q
+
+      - name: Run custom command
+        if: ${{ inputs.task == 'custom' }}
+        shell: bash
+        run: bash -e -o pipefail -c "$CUSTOM_COMMAND"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-${{ inputs.task }}-${{ github.run_id }}
+          path: |
+            artifacts/heavy
+            artifacts/models/probe.pt
+            artifacts/models/metrics.json
+            artifacts/models/train_v2.log
+          if-no-files-found: ignore
+          retention-days: 14

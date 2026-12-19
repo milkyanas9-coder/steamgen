@@ -1,0 +1,1657 @@
+"""Riot Games sign-in + hCaptcha runner (Playwright, system Chrome).
+
+The flow mirrors ``scripts/live/riot_probe.py``: open Riot's identity login,
+fill the credentials supplied through ``RIOT_USER`` / ``RIOT_PASS``, submit
+once and wait for hCaptcha's invisible challenge iframe.  The challenge is then
+classified and analysed.  Without ``--submit`` nothing is clicked on the board:
+the runner records the exact plan it *would* execute.
+
+Supported boards
+----------------
+``size_grid``    prompt ``Click all items bigger/smaller than the reference
+                 object``; 3x3 ``.task`` tiles + header reference ``.image``.
+``animal_scene`` prompt ``Click the animal with paws``; one 500x470 CSS
+                 (1000x940 backing) canvas, often two pages.
+``shape_drag``   prompt ``Move the <object> into the empty slot matching its
+                 shape``; one 1000x940 canvas, one drag then Verify.
+``odd_row``      prompt ``Click the object that is different from its row``;
+                 one 1000x940 canvas with a 4x4 grid, usually two pages.  Page 1
+                 has no Verify/Next button: the board is expected to advance by
+                 itself after the per-row clicks, so the runner waits for a new
+                 page (or a primary button) and fails closed if neither lands.
+
+Gating
+------
+* Capture-only (default) never issues a mouse event against the challenge and
+  never presses Skip/Verify/Next.
+* ``--submit`` clicks the solver's tiles/points (humanised), then exactly one
+  primary Verify/Next button per page and polls for the hCaptcha token.  For
+  ``odd_row`` it solves up to ``pages`` (normally 2) boards in sequence: click
+  each page's points, take one primary button when present, otherwise wait for
+  the page indicator/canvas to change before re-reading and solving the next
+  page.  Skip is never a candidate.
+* Unsupported family, unavailable solver or empty target list all fail closed
+  (non-zero exit, no clicks).
+
+Secrets
+-------
+Credentials are read from the environment only.  Saved artifacts contain no
+passwords, cookies, hCaptcha tokens, login tokens or access tokens - only
+booleans, statuses, solver output, challenge media URLs and the account's
+display name (``game_name#tag_line``).  The login token and access token live
+only in process/browser memory for the duration of the run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import importlib.util
+import json
+import os
+import random
+import re
+import secrets
+import time
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, quote, urlparse
+
+from steamgen.riot.board import (
+    FAMILY_ANIMAL,
+    FAMILY_ODD_ROW,
+    FAMILY_SHAPE_DRAG,
+    FAMILY_SIZE_GRID,
+    FAMILY_UNSUPPORTED,
+    DEFAULT_CANVAS_SIZE,
+    board_advanced,
+    build_plan,
+    canvas_point_to_page,
+    classify_board,
+    css_url,
+    sanitize,
+    strip_media,
+)
+from steamgen.riot.solvers import DEFAULT_ANALYZERS, SolverUnavailable
+
+ROOT = Path(__file__).resolve().parents[3]
+CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+ARTIFACT_ROOT = ROOT / "artifacts" / "runs" / "riot_solve"
+
+# Riot's identity API (display-name lookup only; tokens stay in memory).
+AUTH_BASE = "https://auth.riotgames.com"
+AUTHORIZATION_URL = f"{AUTH_BASE}/api/v1/authorization"
+LOGIN_TOKEN_URL = f"{AUTH_BASE}/api/v1/login-token"
+USERINFO_URL = f"{AUTH_BASE}/userinfo"
+
+# Same client parameters as scripts/live/riot_probe.py::login_url().
+REDIRECT = quote("riotclient://auth/v1/{login_token}", safe="")
+SDK = "26.10.4.3c6410354b7e52f773772d9025b1c68dd048298c"
+
+USER_SELECTOR = 'input[data-testid="input-username"]'
+PASS_SELECTOR = 'input[data-testid="input-password"]'
+SIGNIN_SELECTOR = 'button[data-testid="btn-signin-submit"]'
+PRIMARY_SELECTOR = ".button-submit"
+
+PRIMARY_LABELS = ("verify", "next", "submit", "continue", "check", "done", "confirm")
+BLOCKED_LABELS = ("skip", "cancel", "back", "close", "refresh", "report")
+
+# Odd-row boards auto-advance after the per-row clicks; poll this long for a
+# new page or a primary button before failing closed.
+ODD_ROW_TRANSITION_TIMEOUT_MS = 6000
+ODD_ROW_TRANSITION_POLL_MS = 250
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_NO_CREDENTIALS = 2
+EXIT_UNSUPPORTED = 3
+EXIT_SOLVER_UNAVAILABLE = 4
+EXIT_NO_TARGETS = 5
+EXIT_NO_CHALLENGE = 6
+
+TOKEN_LEN_JS = r"""
+() => {
+  const el = document.querySelector('[name="h-captcha-response"]');
+  return el && el.value ? el.value.length : 0;
+}
+"""
+
+# One dump per board read.  Everything is geometry/text/media only - no
+# cookies, no tokens, no form values.
+BOARD_JS = r"""
+() => {
+  const cssUrl = (value) => {
+    if (!value) return '';
+    const m = /url\(\s*(['"]?)(.*?)\1\s*\)/.exec(value);
+    if (m) return (m[2] || '').trim();
+    const v = String(value).trim();
+    return (v.startsWith('http') || v.startsWith('data:')) ? v : '';
+  };
+  const bg = (el) => {
+    if (!el) return '';
+    try { return getComputedStyle(el).backgroundImage || ''; } catch (e) { return ''; }
+  };
+  const rect = (el) => {
+    const b = el.getBoundingClientRect();
+    return { x: b.x, y: b.y, w: b.width, h: b.height };
+  };
+  const promptEl = document.querySelector('.prompt-text')
+    || document.querySelector('#prompt-question');
+  const prompt = promptEl ? (promptEl.innerText || promptEl.textContent || '').trim() : '';
+
+  const tasks = [...document.querySelectorAll('.task')].map((task, index) => {
+    const inner = task.querySelector('.image');
+    return {
+      index,
+      aria: task.getAttribute('aria-label') || '',
+      pressed: task.getAttribute('aria-pressed') || '',
+      rect: rect(task),
+      bg: cssUrl(bg(inner)),
+      inner_bg: cssUrl(bg(task)),
+    };
+  });
+
+  let reference = '';
+  for (const el of document.querySelectorAll('.image')) {
+    if (el.closest('.task')) continue;
+    const url = cssUrl(bg(el));
+    if (url) { reference = url; break; }
+  }
+  if (!reference) {
+    const example = document.querySelector('.challenge-example .image')
+      || document.querySelector('.examples .image');
+    reference = cssUrl(bg(example));
+  }
+
+  const canvasEl = document.querySelector('canvas');
+  let canvas = null;
+  if (canvasEl) {
+    let png = '';
+    try { png = canvasEl.toDataURL('image/png'); } catch (e) { png = ''; }
+    canvas = {
+      rect: rect(canvasEl),
+      iw: canvasEl.width,
+      ih: canvasEl.height,
+      png,
+    };
+  }
+
+  const buttons = [];
+  for (const el of document.querySelectorAll(
+      'button, [role="button"], input[type="submit"], .button-submit')) {
+    if (el.classList && el.classList.contains('task')) continue;
+    if (el.closest('.task')) continue;
+    const r = rect(el);
+    if (r.w <= 1 || r.h <= 1) continue;
+    let style = null;
+    try { style = getComputedStyle(el); } catch (e) { style = null; }
+    if (style && (style.visibility === 'hidden' || style.display === 'none')) continue;
+    buttons.push({
+      tag: el.tagName,
+      text: (el.innerText || el.textContent || el.value || '').trim().slice(0, 80),
+      aria: el.getAttribute('aria-label') || '',
+      title: el.getAttribute('title') || '',
+      cls: String(el.className || '').slice(0, 120),
+      disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
+      rect: r,
+    });
+  }
+
+  const crumbs = document.querySelectorAll('.Crumb').length;
+  const errorEl = document.querySelector('.error-text');
+  return {
+    url: String(location.href).slice(0, 300),
+    prompt,
+    tasks,
+    reference,
+    canvas,
+    buttons,
+    crumbs,
+    error_text: errorEl ? (errorEl.innerText || '').trim().slice(0, 200) : '',
+  };
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# Login helpers (mirroring scripts/live/riot_probe.py)
+# ---------------------------------------------------------------------------
+
+_PROBE: Any | None = None
+
+
+def _load_probe():
+    """Best-effort import of the recon probe so the URL stays in one place."""
+    global _PROBE
+    if _PROBE is not None:
+        return _PROBE or None
+    path = ROOT / "scripts" / "live" / "riot_probe.py"
+    if not path.is_file():
+        _PROBE = False
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("riot_probe_recon", path)
+        if spec is None or spec.loader is None:
+            _PROBE = False
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _PROBE = module
+    except Exception:  # noqa: BLE001 - fall back to the local copy
+        _PROBE = False
+        return None
+    return _PROBE
+
+
+def login_url() -> str:
+    """Riot identity login URL (identical to the probe's ``login_url()``)."""
+    probe = _load_probe()
+    if probe is not None:
+        try:
+            return probe.login_url()
+        except Exception:  # noqa: BLE001
+            pass
+    return (
+        "https://authenticate.riotgames.com/login"
+        "?client_id=riot-client&locale=en_US"
+        f"&redirect_uri={REDIRECT}"
+        "&platform=windows&remember=true&riot_theme=riot"
+        "&riotclient_product_id=&riotclient_patchline=KeystoneFoundationLiveWin"
+        f"&riotclient_session_id={_uuid()}&sdk_version={SDK}"
+        "&method=riot_identity&code_challenge=oSeJcRP9spwa2DObSWCdurKSle1hdv1IsYBbtC8AC64"
+    )
+
+
+def _uuid() -> str:
+    import uuid  # noqa: PLC0415
+
+    return str(uuid.uuid4())
+
+
+def launch_browser(playwright, *, headed: bool = False):
+    """System Chrome, headless by default, automation flags suppressed."""
+    return playwright.chromium.launch(
+        executable_path=CHROME,
+        headless=not headed,
+        args=["--disable-blink-features=AutomationControlled"],
+        ignore_default_args=["--enable-automation"],
+    )
+
+
+def sign_in(page, user: str, password: str, *, wait_ms: int = 4500) -> None:
+    """Open the login page and submit the form once (no account creation)."""
+    page.goto(login_url(), wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(wait_ms)
+    page.fill(USER_SELECTOR, user)
+    page.fill(PASS_SELECTOR, password)
+    page.wait_for_timeout(700)
+    page.click(SIGNIN_SELECTOR, timeout=8000)
+
+
+def challenge_frames(page) -> list:
+    out = []
+    try:
+        frames = list(page.frames)
+    except Exception:  # noqa: BLE001
+        return out
+    for frame in frames:
+        try:
+            if "frame=challenge" in (frame.url or ""):
+                out.append(frame)
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+def wait_challenge(page, timeout: float = 20.0, *, poll_ms: int = 300):
+    """Wait for the visible hCaptcha challenge iframe (width > 100)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for frame in challenge_frames(page):
+            try:
+                box = frame.frame_element().bounding_box()
+            except Exception:  # noqa: BLE001
+                box = None
+            if box and box.get("width", 0) > 100:
+                return frame
+        page.wait_for_timeout(poll_ms)
+    return None
+
+
+def board_ready(board: dict | None) -> bool:
+    """True once the challenge board has rendered its canvas or 9 tiles."""
+    board = board or {}
+    canvas = board.get("canvas") or {}
+    if isinstance(canvas, dict) and (canvas.get("png") or canvas.get("rect")):
+        return True
+    return len(board.get("tasks") or []) == 9
+
+
+def wait_board_ready(page, frame, *, timeout: float = 20.0, poll_ms: int = 350) -> bool:
+    """Wait past the loading spinner before reading the challenge board.
+
+    Some hCaptcha boards paint the prompt header immediately but mount the
+    canvas/tile grid a few seconds later.  Reading too early produces an empty
+    board even though the challenge is healthy.
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if board_ready(read_board(frame)):
+                return True
+        except Exception:  # noqa: BLE001 - frame still navigating
+            pass
+        page.wait_for_timeout(poll_ms)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Board reading
+# ---------------------------------------------------------------------------
+
+
+def read_board(frame) -> dict:
+    """Dump the challenge frame into the plain board dict used by ``board.py``."""
+    info = frame.evaluate(BOARD_JS) or {}
+    tasks = []
+    for item in info.get("tasks") or []:
+        rect = item.get("rect") or {}
+        tasks.append(
+            {
+                "index": int(item.get("index") or len(tasks)),
+                "aria": item.get("aria") or "",
+                "pressed": item.get("pressed") or "",
+                "rect": {
+                    "x": float(rect.get("x") or 0),
+                    "y": float(rect.get("y") or 0),
+                    "w": float(rect.get("w") or 0),
+                    "h": float(rect.get("h") or 0),
+                },
+                "bg": css_url(item.get("bg")),
+                "inner_bg": css_url(item.get("inner_bg")),
+            }
+        )
+    canvas = info.get("canvas")
+    if isinstance(canvas, dict):
+        rect = canvas.get("rect") or {}
+        canvas = {
+            "rect": {
+                "x": float(rect.get("x") or 0),
+                "y": float(rect.get("y") or 0),
+                "w": float(rect.get("w") or 0),
+                "h": float(rect.get("h") or 0),
+            },
+            "iw": int(canvas.get("iw") or 0),
+            "ih": int(canvas.get("ih") or 0),
+            "png": canvas.get("png") or "",
+        }
+    else:
+        canvas = None
+    return {
+        "url": info.get("url") or "",
+        "prompt": info.get("prompt") or "",
+        "tasks": tasks,
+        "reference": css_url(info.get("reference")),
+        "canvas": canvas,
+        "buttons": list(info.get("buttons") or []),
+        "crumbs": int(info.get("crumbs") or 0),
+        "error_text": info.get("error_text") or "",
+    }
+
+
+def iframe_box(frame) -> dict | None:
+    """Challenge iframe bounding box in page coordinates."""
+    try:
+        element = frame.frame_element()
+    except Exception:  # noqa: BLE001
+        return None
+    if element is None:
+        return None
+    try:
+        box = element.bounding_box()
+    except Exception:  # noqa: BLE001
+        return None
+    if not box:
+        return None
+    return {
+        "x": float(box.get("x") or 0),
+        "y": float(box.get("y") or 0),
+        "width": float(box.get("width") or 0),
+        "height": float(box.get("height") or 0),
+    }
+
+
+def canvas_page_box(frame, board: dict) -> dict | None:
+    """Canvas rect (frame space) + iframe origin (page space) for mapping."""
+    canvas = (board or {}).get("canvas") or {}
+    rect = canvas.get("rect")
+    if not rect:
+        return None
+    outer = iframe_box(frame) or {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0}
+    return {
+        "rect": {
+            "x": float(rect.get("x") or 0),
+            "y": float(rect.get("y") or 0),
+            "w": float(rect.get("w") or 0),
+            "h": float(rect.get("h") or 0),
+        },
+        "iframe": outer,
+        "iw": float(canvas.get("iw") or DEFAULT_CANVAS_SIZE[0]),
+        "ih": float(canvas.get("ih") or DEFAULT_CANVAS_SIZE[1]),
+        "mapped": outer["width"] > 0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Humanised input
+# ---------------------------------------------------------------------------
+
+
+def human_move(page, x: float, y: float) -> None:
+    try:
+        page.mouse.move(x, y, steps=random.randint(9, 18))
+    except TypeError:
+        page.mouse.move(x, y)
+    page.wait_for_timeout(random.randint(40, 120))
+
+
+def human_click(page, x: float, y: float) -> None:
+    human_move(page, x, y)
+    page.wait_for_timeout(random.randint(80, 220))
+    page.mouse.down()
+    page.wait_for_timeout(random.randint(45, 110))
+    page.mouse.up()
+    page.wait_for_timeout(random.randint(90, 200))
+
+
+def click_locator(page, locator) -> dict | None:
+    try:
+        box = locator.bounding_box()
+    except Exception:  # noqa: BLE001
+        return None
+    if not box:
+        return None
+    width = float(box.get("width", box.get("w", 0)) or 0)
+    height = float(box.get("height", box.get("h", 0)) or 0)
+    if width <= 0 or height <= 0:
+        return None
+    x = float(box["x"]) + width * random.uniform(0.36, 0.64)
+    y = float(box["y"]) + height * random.uniform(0.36, 0.64)
+    human_click(page, x, y)
+    return {"x": round(x, 1), "y": round(y, 1)}
+
+
+def human_drag(page, x1: float, y1: float, x2: float, y2: float) -> None:
+    """Press on the object, glide along an eased path and release at target."""
+    human_move(page, x1, y1)
+    page.wait_for_timeout(random.randint(120, 260))
+    page.mouse.down()
+    page.wait_for_timeout(random.randint(150, 300))
+    steps = random.randint(18, 30)
+    for step in range(1, steps + 1):
+        t = step / float(steps)
+        ease = t * t * (3.0 - 2.0 * t)
+        if step == steps:
+            x, y = x2, y2
+        else:
+            x = x1 + (x2 - x1) * ease + random.uniform(-1.2, 1.2)
+            y = y1 + (y2 - y1) * ease + random.uniform(-1.2, 1.2)
+        page.mouse.move(x, y)
+        page.wait_for_timeout(random.randint(12, 28))
+    page.wait_for_timeout(random.randint(180, 350))
+    page.mouse.move(x2, y2)
+    page.wait_for_timeout(random.randint(120, 240))
+    page.mouse.up()
+    page.wait_for_timeout(random.randint(250, 450))
+
+
+# ---------------------------------------------------------------------------
+# Button gating
+# ---------------------------------------------------------------------------
+
+
+def _button_label(locator) -> tuple[str, str]:
+    try:
+        text = (locator.inner_text() or "").strip()
+    except Exception:  # noqa: BLE001
+        text = ""
+    try:
+        aria = locator.get_attribute("aria-label") or ""
+    except Exception:  # noqa: BLE001
+        aria = ""
+    return text, aria
+
+
+def _is_disabled(locator) -> bool:
+    try:
+        if locator.get_attribute("aria-disabled") == "true":
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return bool(locator.is_disabled())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def find_primary_button(frame) -> dict | None:
+    """First enabled Verify/Next/Submit button; never Skip or a secondary link."""
+    try:
+        locator = frame.locator(PRIMARY_SELECTOR)
+        count = locator.count()
+    except Exception:  # noqa: BLE001
+        return None
+    for index in range(count):
+        try:
+            element = locator.nth(index)
+        except Exception:  # noqa: BLE001
+            continue
+        text, aria = _button_label(element)
+        label = (text or aria).strip()
+        if not label:
+            continue
+        low = label.lower()
+        if any(word in low for word in BLOCKED_LABELS):
+            continue
+        if not any(low.startswith(word) for word in PRIMARY_LABELS):
+            continue
+        if _is_disabled(element):
+            continue
+        return {"index": index, "label": label, "locator": element}
+    return None
+
+
+def wait_primary_button(
+    page, frame, *, timeout_ms: int = 4000, poll_ms: int = 250
+) -> dict | None:
+    """Poll for the post-selection Verify/Next button (the label changes async)."""
+    attempts = max(1, int(timeout_ms // max(poll_ms, 1)) + 1)
+    for _ in range(attempts):
+        button = find_primary_button(frame)
+        if button is not None:
+            return button
+        page.wait_for_timeout(poll_ms)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Clicks
+# ---------------------------------------------------------------------------
+
+
+def click_grid_tiles(page, frame, indices: list[int]) -> list[dict]:
+    """Click ``.task`` tiles by DOM index (aria ``Challenge Image N`` - 1)."""
+    try:
+        tasks = frame.locator(".task")
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"tile locator unavailable: {exc!r}") from exc
+    clicks: list[dict] = []
+    for index in indices:
+        try:
+            locator = tasks.nth(int(index))
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"tile {index} locator failed: {exc!r}") from exc
+        point = click_locator(page, locator)
+        if point is None:
+            raise RuntimeError(f"tile {index} has no bounding box")
+        clicks.append({"kind": "tile", "index": int(index), "page": [point["x"], point["y"]]})
+        page.wait_for_timeout(random.randint(180, 420))
+    return clicks
+
+
+def click_canvas_points(page, box: dict, points: list[list[float]]) -> list[dict]:
+    """Click canvas-backing points after mapping them to page coordinates."""
+    order = list(points)
+    random.shuffle(order)  # humans do not click in solver-confidence order
+    clicks: list[dict] = []
+    for point in order:
+        cx, cy = float(point[0]), float(point[1])
+        x, y = canvas_point_to_page(
+            box["rect"], box["iframe"], cx, cy, box.get("iw"), box.get("ih")
+        )
+        human_click(page, x, y)
+        clicks.append(
+            {
+                "kind": "canvas",
+                "point": [round(cx, 1), round(cy, 1)],
+                "page": [round(x, 1), round(y, 1)],
+            }
+        )
+        page.wait_for_timeout(random.randint(180, 420))
+    return clicks
+
+
+def drag_canvas_points(
+    page, box: dict, start: list[float], end: list[float]
+) -> dict:
+    """Drag one canvas-backing point onto another via page coordinates."""
+    sx, sy = float(start[0]), float(start[1])
+    ex, ey = float(end[0]), float(end[1])
+    x1, y1 = canvas_point_to_page(
+        box["rect"], box["iframe"], sx, sy, box.get("iw"), box.get("ih")
+    )
+    x2, y2 = canvas_point_to_page(
+        box["rect"], box["iframe"], ex, ey, box.get("iw"), box.get("ih")
+    )
+    human_drag(page, x1, y1, x2, y2)
+    return {
+        "kind": "drag",
+        "from": [round(sx, 1), round(sy, 1)],
+        "to": [round(ex, 1), round(ey, 1)],
+        "page_from": [round(x1, 1), round(y1, 1)],
+        "page_to": [round(x2, 1), round(y2, 1)],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pass / login polling
+# ---------------------------------------------------------------------------
+
+
+def token_present(page) -> bool:
+    """True once hCaptcha's response input holds a token (value never logged)."""
+    try:
+        length = int(page.evaluate(TOKEN_LEN_JS) or 0)
+    except Exception:  # noqa: BLE001
+        return False
+    return length >= 100
+
+
+def challenge_open(page) -> bool:
+    for frame in challenge_frames(page):
+        try:
+            box = frame.frame_element().bounding_box()
+        except Exception:  # noqa: BLE001
+            continue
+        if box and box.get("width", 0) > 100:
+            return True
+    return False
+
+
+def wait_for_pass(page, *, timeout: float = 12.0, poll_ms: int = 400) -> dict:
+    """Poll for the hCaptcha token, or for the challenge iframe to close."""
+    deadline = time.time() + timeout
+    token = False
+    while time.time() < deadline:
+        token = token_present(page)
+        if token:
+            return {"passed": True, "token": True, "challenge_open": challenge_open(page)}
+        if not challenge_open(page):
+            # The iframe can close a beat before the token lands in the parent.
+            page.wait_for_timeout(poll_ms)
+            token = token_present(page)
+            return {
+                "passed": True,
+                "token": token,
+                "challenge_open": challenge_open(page),
+            }
+        page.wait_for_timeout(poll_ms)
+    return {"passed": False, "token": token, "challenge_open": challenge_open(page)}
+
+
+def wait_odd_row_outcome(
+    page,
+    frame,
+    previous_board: dict,
+    *,
+    look_for_button: bool = True,
+    timeout_ms: int = ODD_ROW_TRANSITION_TIMEOUT_MS,
+    poll_ms: int = ODD_ROW_TRANSITION_POLL_MS,
+) -> tuple[str, Any]:
+    """Poll one odd-row page after its canvas clicks.
+
+    Returns one of:
+
+    * ``("button", button)`` when an enabled primary Verify/Next/Submit button
+      appears (only when ``look_for_button``; Skip is never returned),
+    * ``("advanced", board)`` when the frame renders a different canvas page,
+    * ``("passed", None)`` when the hCaptcha token has already landed,
+    * ``("", None)`` on timeout.
+
+    Never clicks anything, so a stuck board cannot cause extra clicks.
+    """
+    attempts = max(1, int(timeout_ms // max(poll_ms, 1)) + 1)
+    for attempt in range(attempts):
+        if look_for_button:
+            button = find_primary_button(frame)
+            if button is not None:
+                return "button", button
+        if token_present(page):
+            return "passed", None
+        try:
+            current = read_board(frame)
+        except Exception:  # noqa: BLE001 - frame may be navigating between pages
+            current = None
+        if isinstance(current, dict) and board_advanced(previous_board, current):
+            return "advanced", current
+        if attempt + 1 < attempts:
+            page.wait_for_timeout(poll_ms)
+    return "", None
+
+
+def safe_url(url: str) -> str:
+    """Scheme/host/path only - query strings can carry session material."""
+    try:
+        parsed = urlparse(url or "")
+    except Exception:  # noqa: BLE001
+        return ""
+    if not parsed.scheme:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+
+
+def make_response_recorder(
+    events: list[dict], *, login_state: dict | None = None
+) -> Callable:
+    """Record safe status metadata; optionally keep ``login_token`` in memory.
+
+    The token is written only to the caller-owned ``login_state`` dict (never
+    to ``events``, artifacts, logs or stdout) so the display-name lookup can
+    exchange it for an authenticated session after the browser login.
+    """
+
+    def _record(response) -> None:
+        try:
+            url = response.url or ""
+        except Exception:  # noqa: BLE001
+            return
+        if "/api/v1/login" not in url:
+            return
+        try:
+            status = int(response.status)
+        except Exception:  # noqa: BLE001
+            status = 0
+        try:
+            method = str(response.request.method or "").upper()
+        except Exception:  # noqa: BLE001
+            method = ""
+        entry: dict = {
+            "path": "/api/v1/login",
+            "status": status,
+            "method": method,
+            "has_success": False,
+        }
+        if method in ("PUT", "POST"):
+            try:
+                data = response.json()
+            except Exception:  # noqa: BLE001
+                data = None
+            if isinstance(data, dict):
+                success = data.get("success")
+                if isinstance(success, dict):
+                    entry["has_success"] = True
+                    if login_state is not None:
+                        token = success.get("login_token")
+                        if isinstance(token, str) and token:
+                            login_state["login_token"] = token
+        events.append(entry)
+
+    return _record
+
+
+def wait_login_result(page, events: list[dict], *, timeout: float = 20.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if events:
+            put = [
+                evt
+                for evt in events
+                if str(evt.get("method") or "").upper() in ("PUT", "POST")
+            ]
+            last = put[-1] if put else events[-1]
+            return {
+                "posted": True,
+                "status": last.get("status"),
+                "method": last.get("method") or "",
+                "has_success": bool(last.get("has_success")),
+                "redirected": False,
+                "url": safe_url(page.url),
+            }
+        try:
+            url = page.url or ""
+        except Exception:  # noqa: BLE001
+            url = ""
+        if url and "authenticate.riotgames.com" not in url and "/login" not in url:
+            return {
+                "posted": False,
+                "status": None,
+                "method": "",
+                "has_success": False,
+                "redirected": True,
+                "url": safe_url(url),
+            }
+        page.wait_for_timeout(400)
+    return {
+        "posted": bool(events),
+        "status": events[-1].get("status") if events else None,
+        "method": events[-1].get("method", "") if events else "",
+        "has_success": bool(events[-1].get("has_success")) if events else False,
+        "redirected": False,
+        "url": safe_url(getattr(page, "url", "") or ""),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Display name (in-memory only)
+# ---------------------------------------------------------------------------
+
+
+def _access_token_from_authorization(data: Any) -> str | None:
+    """Pull ``access_token`` out of Riot's authorization response URI."""
+    if not isinstance(data, dict):
+        return None
+    response = data.get("response")
+    parameters = response.get("parameters") if isinstance(response, dict) else None
+    uri = parameters.get("uri") if isinstance(parameters, dict) else None
+    if not isinstance(uri, str) or not uri:
+        return None
+    try:
+        parsed = urlparse(uri)
+    except Exception:  # noqa: BLE001
+        return None
+    values: dict[str, str] = {}
+    for part in (parsed.query or "", parsed.fragment or ""):
+        try:
+            for key, items in parse_qs(part).items():
+                if items and isinstance(items[0], str):
+                    values[key] = items[0]
+        except Exception:  # noqa: BLE001
+            continue
+    token = values.get("access_token")
+    return token if isinstance(token, str) and token else None
+
+
+def display_name_from_userinfo(data: Any) -> dict | None:
+    """Extract only the account display name fields from a userinfo payload."""
+    if not isinstance(data, dict):
+        return None
+    sources: list[dict] = []
+    acct = data.get("acct")
+    if isinstance(acct, dict):
+        sources.append(acct)
+    account = data.get("account")
+    if isinstance(account, dict):
+        sources.append(account)
+    sources.append(data)
+    for source in sources:
+        name = None
+        for key in ("game_name", "gameName", "display_name", "displayName", "name"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                name = value.strip()
+                break
+        if not name:
+            continue
+        if len(name) > 120:
+            continue
+        tag = None
+        for key in ("tag_line", "tagLine", "tag", "tagline"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                tag = value.strip()
+                break
+        if tag and len(tag) > 24:
+            tag = None
+        display = f"{name}#{tag}" if tag else name
+        return {
+            "game_name": name,
+            "tag_line": tag or "",
+            "display_name": display,
+        }
+    return None
+
+
+def _response_json(response) -> Any:
+    try:
+        return response.json()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def fetch_display_name(client, login_state: dict | None, *, timeout_ms: int = 20000) -> dict:
+    """Resolve the signed-in account's display name via Riot's auth API.
+
+    Runs on Playwright's APIRequestContext, which shares the browser context's
+    cookie jar.  Tokens are used transiently in memory and never returned or
+    logged; only status codes and the public display name are reported.
+    """
+    out: dict = {
+        "ok": False,
+        "game_name": "",
+        "tag_line": "",
+        "display_name": "",
+        "stages": {},
+        "error": None,
+    }
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    state = login_state or {}
+
+    # 1. Exchange the one-time login token for an authenticated session cookie.
+    token = state.get("login_token")
+    if isinstance(token, str) and token:
+        try:
+            resp = client.post(
+                LOGIN_TOKEN_URL,
+                data={
+                    "authentication_type": "RiotAuth",
+                    "code_verifier": "",
+                    "login_token": token,
+                    "persist_login": False,
+                },
+                headers=headers,
+                timeout=timeout_ms,
+            )
+            out["stages"]["login_token_status"] = int(resp.status)
+            state["login_token"] = None  # one-time; drop as soon as it is used
+        except Exception:  # noqa: BLE001
+            out["stages"]["login_token_status"] = 0
+
+    # 2. Authorize the client to obtain a short-lived access token.
+    access_token = None
+    try:
+        resp = client.post(
+            AUTHORIZATION_URL,
+            data={
+                "client_id": "riot-client",
+                "nonce": base64.urlsafe_b64encode(secrets.token_bytes(16)).decode("ascii"),
+                "redirect_uri": "http://localhost/redirect",
+                "response_type": "token id_token",
+                "scope": "account openid",
+            },
+            headers=headers,
+            timeout=timeout_ms,
+        )
+        out["stages"]["authorization_status"] = int(resp.status)
+        auth_data = _response_json(resp)
+        access_token = _access_token_from_authorization(auth_data)
+    except Exception:  # noqa: BLE001
+        out["stages"]["authorization_status"] = 0
+
+    if not access_token:
+        out["error"] = "authorization did not return a token"
+        return out
+
+    # 3. Ask userinfo for identity; keep only the display-name fields.
+    try:
+        resp = client.post(
+            USERINFO_URL,
+            data={},
+            headers={**headers, "Authorization": f"Bearer {access_token}"},
+            timeout=timeout_ms,
+        )
+        out["stages"]["userinfo_status"] = int(resp.status)
+        identity = display_name_from_userinfo(_response_json(resp))
+    except Exception:  # noqa: BLE001
+        out["stages"]["userinfo_status"] = 0
+        identity = None
+
+    if identity is None:
+        out["error"] = "userinfo did not include a display name"
+        return out
+    out.update(identity)
+    out["ok"] = True
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Artifacts
+# ---------------------------------------------------------------------------
+
+
+def write_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(value, indent=2, ensure_ascii=False, default=str), encoding="utf8"
+    )
+
+
+def save_page_screenshot(page, path: Path) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(path))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def save_frame_screenshot(frame, path: Path) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame.frame_element().screenshot(path=str(path))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def save_canvas_png(board: dict, out_dir: Path) -> None:
+    canvas = (board or {}).get("canvas") or {}
+    png = canvas.get("png") or ""
+    if not (isinstance(png, str) and png.startswith("data:") and "," in png):
+        return
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "canvas.png").write_bytes(base64.b64decode(png.split(",", 1)[1]))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Challenge solve / submit
+# ---------------------------------------------------------------------------
+
+
+def _button_record(button: dict | None, clicked: dict | None, *, submit: bool) -> dict:
+    record: dict = {
+        "selector": PRIMARY_SELECTOR,
+        "expected": list(PRIMARY_LABELS[:3]),
+        "would_click": bool(submit),
+    }
+    if button is not None:
+        record["label"] = button.get("label", "")
+        record["observed"] = True
+        record["clicked"] = clicked
+    else:
+        record["observed"] = False
+        record["label"] = ""
+    return record
+
+
+def run_challenge(
+    page,
+    frame,
+    out_dir: str | Path,
+    *,
+    submit: bool = False,
+    analyzers: dict[str, Callable[..., dict]] | None = None,
+    max_pages: int = 3,
+) -> dict:
+    """Classify, analyse and (only with ``submit``) act on one challenge board.
+
+    Returns a result dict with ``exit_code``; never raises for the expected
+    unsupported / unavailable / no-target paths.
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    table = {**DEFAULT_ANALYZERS, **(analyzers or {})}
+
+    result: dict = {
+        "family": FAMILY_UNSUPPORTED,
+        "supported": False,
+        "prompt": "",
+        "submit": bool(submit),
+        "exit_code": EXIT_ERROR,
+        "clicks": [],
+        "pages": [],
+        "token": False,
+        "passed": False,
+        "error": None,
+        "plan": {},
+    }
+
+    board = read_board(frame)
+    save_page_screenshot(page, out_dir / "page.png")
+    save_frame_screenshot(frame, out_dir / "frame.png")
+    save_canvas_png(board, out_dir)
+    write_json(out_dir / "board.json", strip_media(board))
+
+    classification = classify_board(board)
+    result.update(
+        {
+            "family": classification["family"],
+            "supported": classification["supported"],
+            "prompt": classification["prompt"],
+            "reason": classification["reason"],
+            "page": classification["page"],
+            "total_pages": classification["pages"],
+        }
+    )
+
+    def _finish(plan: dict, code: int, error: str | None = None) -> dict:
+        write_json(out_dir / "plan.json", plan)
+        result.update({"plan": plan, "exit_code": code, "error": error})
+        return result
+
+    if not classification["supported"]:
+        plan = build_plan(board, classification, {}, submit=submit)
+        plan["notes"].append(classification["reason"])
+        return _finish(plan, EXIT_UNSUPPORTED, classification["reason"])
+
+    analyzer = table.get(classification["family"])
+    if analyzer is None:
+        plan = build_plan(board, classification, {}, submit=submit)
+        plan["supported"] = False
+        plan["notes"].append("no analyzer registered for this family")
+        return _finish(plan, EXIT_SOLVER_UNAVAILABLE, "no analyzer registered")
+
+    try:
+        analysis = analyzer(board, out_dir)
+    except SolverUnavailable as exc:
+        plan = build_plan(board, classification, {}, submit=submit)
+        plan["supported"] = False
+        plan["notes"].append(str(exc))
+        return _finish(plan, EXIT_SOLVER_UNAVAILABLE, str(exc))
+    except Exception as exc:  # noqa: BLE001 - fail closed on solver crashes
+        plan = build_plan(board, classification, {}, submit=submit)
+        plan["supported"] = False
+        plan["notes"].append(f"analyzer crashed: {exc!r}")
+        return _finish(plan, EXIT_ERROR, f"analyzer crashed: {exc!r}")
+
+    write_json(out_dir / "analysis.json", sanitize(analysis.get("detail", analysis)))
+
+    outer = iframe_box(frame) or {}
+    if classification["family"] in (FAMILY_ANIMAL, FAMILY_SHAPE_DRAG, FAMILY_ODD_ROW):
+        canvas_box = canvas_page_box(frame, board) or {"iframe": outer}
+    else:
+        # Tiles live in iframe space too; the plan records page-space centres.
+        canvas_box = {"iframe": outer}
+    plan = build_plan(
+        board, classification, analysis, canvas_box=canvas_box, submit=submit
+    )
+    if not plan["targets"]:
+        plan["notes"].append("solver returned no targets")
+        return _finish(plan, EXIT_NO_TARGETS, "solver returned no targets")
+
+    write_json(out_dir / "plan.json", plan)
+    result.update(
+        {"plan": plan, "targets": plan["targets"], "solver": plan["solver"]}
+    )
+
+    if not submit:
+        result["exit_code"] = EXIT_OK
+        return result
+
+    # ---- submit path -----------------------------------------------------
+    try:
+        if classification["family"] == FAMILY_SIZE_GRID:
+            clicks = click_grid_tiles(page, frame, plan["targets"])
+            result["clicks"] = clicks
+            button = wait_primary_button(page, frame)
+            if button is None:
+                result["plan"]["button"] = _button_record(None, None, submit=True)
+                result["error"] = "Verify/Next button never appeared; not clicking Skip"
+                result["exit_code"] = EXIT_ERROR
+                write_json(out_dir / "plan.json", result["plan"])
+                return result
+            clicked = click_locator(page, button["locator"])
+            result["plan"]["button"] = _button_record(button, clicked, submit=True)
+            result["pages"].append(
+                {"page": 1, "clicks": clicks, "button": button["label"]}
+            )
+
+        elif classification["family"] == FAMILY_ODD_ROW:
+            # Odd-row pages: click the single odd object, then either press
+            # the one primary button that appears or wait for the board to
+            # advance to the next page (page 1 normally has no Verify/Next
+            # button).  Skip is never a candidate; a stuck or unexpected board
+            # fails closed.
+            pages = max(
+                1,
+                min(
+                    int(plan.get("pages") or classification.get("pages") or 1),
+                    int(max_pages or 1),
+                ),
+            )
+            current = board
+            current_classification = classification
+            page_points = [[float(p[0]), float(p[1])] for p in plan["targets"]]
+            for page_index in range(pages):
+                page_number = page_index + 1
+                last_page = page_number >= pages
+                box = canvas_page_box(frame, current)
+                if box is None:
+                    result["error"] = (
+                        f"odd_row page {page_number}: challenge canvas disappeared"
+                    )
+                    result["exit_code"] = EXIT_ERROR
+                    break
+                if not page_points:
+                    result["error"] = (
+                        f"odd_row page {page_number}: solver returned no targets"
+                    )
+                    result["exit_code"] = EXIT_NO_TARGETS
+                    break
+
+                clicks = click_canvas_points(page, box, page_points)
+                result["clicks"].extend(clicks)
+                record: dict = {
+                    "page": page_number,
+                    "indicator": current_classification.get("page"),
+                    "points": page_points,
+                    "clicks": clicks,
+                    "button": None,
+                    "button_click": None,
+                    "advanced": False,
+                }
+                result["pages"].append(record)
+
+                event, payload = wait_odd_row_outcome(
+                    page, frame, current, look_for_button=True
+                )
+                new_board: dict | None = None
+                if event == "button":
+                    label = str(payload.get("label") or "")
+                    clicked = click_locator(page, payload["locator"])
+                    record["button"] = label
+                    record["button_click"] = clicked
+                    if last_page:
+                        break
+                    # Exactly one primary click per page.  If more pages remain,
+                    # wait for the board to advance without pressing anything else.
+                    event, payload = wait_odd_row_outcome(
+                        page, frame, current, look_for_button=False
+                    )
+                    if event == "advanced":
+                        new_board = payload
+                    elif event == "passed":
+                        record["passed_early"] = True
+                        break
+                    else:
+                        result["error"] = (
+                            f"odd_row page {page_number}: clicked {label!r} but the "
+                            "board did not advance; not clicking Skip"
+                        )
+                        result["exit_code"] = EXIT_ERROR
+                        break
+                elif event == "advanced":
+                    if last_page:
+                        result["error"] = (
+                            f"odd_row page {page_number}: board advanced past the "
+                            f"{pages}-page budget; stopping without further clicks"
+                        )
+                        result["exit_code"] = EXIT_ERROR
+                        break
+                    new_board = payload
+                elif event == "passed":
+                    record["passed_early"] = True
+                    break
+                else:
+                    if last_page:
+                        # No button on the final page: the clicks are expected to
+                        # auto-submit; wait_for_pass below is the judge.
+                        break
+                    result["error"] = (
+                        f"odd_row page {page_number}: no Verify/Next button and the "
+                        "board did not advance; not clicking Skip"
+                    )
+                    result["exit_code"] = EXIT_ERROR
+                    break
+
+                if not isinstance(new_board, dict):
+                    result["error"] = (
+                        f"odd_row page {page_number}: no board snapshot after advance"
+                    )
+                    result["exit_code"] = EXIT_ERROR
+                    break
+                record["advanced"] = True
+                current = new_board
+                save_canvas_png(current, out_dir)
+                next_number = page_number + 1
+                write_json(out_dir / f"board_page{next_number}.json", strip_media(current))
+                current_classification = classify_board(current)
+                if (
+                    current_classification["family"] != FAMILY_ODD_ROW
+                    or not current_classification["supported"]
+                ):
+                    result["error"] = (
+                        f"odd_row page {next_number}: board changed to "
+                        f"{current_classification['family']} "
+                        f"({current_classification['reason']}); stopping without clicks"
+                    )
+                    result["exit_code"] = EXIT_ERROR
+                    break
+                try:
+                    next_analysis = analyzer(current, out_dir)
+                except SolverUnavailable as exc:
+                    result["error"] = str(exc)
+                    result["exit_code"] = EXIT_SOLVER_UNAVAILABLE
+                    break
+                except Exception as exc:  # noqa: BLE001 - fail closed on solver crash
+                    result["error"] = (
+                        f"odd_row page {next_number}: analyzer crashed: {exc!r}"
+                    )
+                    result["exit_code"] = EXIT_ERROR
+                    break
+                write_json(
+                    out_dir / f"analysis_page{next_number}.json",
+                    sanitize(
+                        next_analysis.get("detail", next_analysis)
+                        if isinstance(next_analysis, dict)
+                        else next_analysis
+                    ),
+                )
+                next_box = canvas_page_box(frame, current) or {"iframe": outer}
+                next_plan = build_plan(
+                    current,
+                    current_classification,
+                    next_analysis if isinstance(next_analysis, dict) else {},
+                    canvas_box=next_box,
+                    submit=True,
+                )
+                write_json(out_dir / f"plan_page{next_number}.json", next_plan)
+                page_points = [
+                    [float(p[0]), float(p[1])] for p in next_plan.get("targets") or ()
+                ]
+
+        else:  # animal scene or shape drag, possibly multi-page for animal
+            pages = max(1, min(int(plan.get("pages") or 1), int(max_pages or 1)))
+            current = board
+            for page_index in range(pages):
+                if page_index > 0:
+                    page.wait_for_timeout(900)
+                    current = read_board(frame)
+                    save_canvas_png(current, out_dir)
+                box = canvas_page_box(frame, current)
+                if box is None:
+                    result["error"] = "challenge canvas disappeared"
+                    break
+                try:
+                    # Page 1 was already analysed above; later pages get a
+                    # fresh canvas snapshot and a fresh solve.
+                    page_analysis = (
+                        analysis if page_index == 0 else analyzer(current, out_dir)
+                    )
+                except SolverUnavailable as exc:
+                    result["error"] = str(exc)
+                    break
+                if classification["family"] == FAMILY_SHAPE_DRAG:
+                    drag = page_analysis.get("drag") if isinstance(page_analysis, dict) else None
+                    if not isinstance(drag, dict) or not drag.get("from") or not drag.get("to"):
+                        result["error"] = "shape_drag solver returned no drag"
+                        result["exit_code"] = EXIT_NO_TARGETS
+                        break
+                    drag_click = drag_canvas_points(
+                        page, box, drag["from"], drag["to"]
+                    )
+                    result["clicks"].append(drag_click)
+                    button = wait_primary_button(page, frame, timeout_ms=6000)
+                    if button is None:
+                        result["error"] = (
+                            "shape_drag: Verify/Next never appeared; not clicking Skip"
+                        )
+                        result["exit_code"] = EXIT_ERROR
+                        break
+                    clicked = click_locator(page, button["locator"])
+                    result["pages"].append(
+                        {
+                            "page": page_index + 1,
+                            "drag": drag_click,
+                            "button": button["label"],
+                            "button_click": clicked,
+                        }
+                    )
+                    break
+                points = [
+                    [float(p[0]), float(p[1])]
+                    for p in page_analysis.get("points") or ()
+                ]
+                if not points:
+                    result["error"] = f"page {page_index + 1}: solver returned no targets"
+                    result["exit_code"] = EXIT_NO_TARGETS
+                    break
+                clicks = click_canvas_points(page, box, points)
+                result["clicks"].extend(clicks)
+                button = wait_primary_button(page, frame)
+                if button is None:
+                    result["error"] = (
+                        f"page {page_index + 1}: Verify/Next never appeared; "
+                        "not clicking Skip"
+                    )
+                    result["exit_code"] = EXIT_ERROR
+                    break
+                clicked = click_locator(page, button["locator"])
+                result["pages"].append(
+                    {
+                        "page": page_index + 1,
+                        "points": points,
+                        "clicks": clicks,
+                        "button": button["label"],
+                        "button_click": clicked,
+                    }
+                )
+                if button["label"].strip().lower().startswith("next"):
+                    continue
+                break
+    except Exception as exc:  # noqa: BLE001 - never leave a half plan silent
+        result["error"] = repr(exc)
+        result["exit_code"] = EXIT_ERROR
+        write_json(out_dir / "plan.json", result.get("plan") or {})
+        return result
+
+    if result["error"] and result["exit_code"] == EXIT_NO_TARGETS:
+        write_json(out_dir / "plan.json", result["plan"])
+        return result
+    if result["error"]:
+        result["exit_code"] = result["exit_code"] or EXIT_ERROR
+        write_json(out_dir / "plan.json", result["plan"])
+        return result
+
+    passed = wait_for_pass(page, timeout=12.0)
+    result.update(
+        {
+            "token": bool(passed["token"]),
+            "challenge_open": bool(passed["challenge_open"]),
+            "passed": bool(passed["passed"]),
+            "exit_code": EXIT_OK if passed["passed"] else EXIT_ERROR,
+        }
+    )
+    write_json(out_dir / "plan.json", result["plan"])
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Session / CLI
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Riot sign-in + hCaptcha runner. Capture-only by default; "
+            "pass --submit to actually answer the challenge."
+        )
+    )
+    parser.add_argument(
+        "--submit",
+        action="store_true",
+        help="click the solver's tiles/points and Verify (default: plan only)",
+    )
+    parser.add_argument("--headed", action="store_true", help="show the browser")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=20.0,
+        help="seconds to wait for the challenge frame / login result",
+    )
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=3,
+        help=(
+            "maximum canvas pages to solve when submitting "
+            "(animal_scene / odd_row)"
+        ),
+    )
+    parser.add_argument(
+        "--out",
+        default=None,
+        help="artifact directory (default artifacts/runs/riot_solve/<stamp>)",
+    )
+    return parser.parse_args(argv)
+
+
+def run_session(args: argparse.Namespace) -> tuple[int, dict]:
+    user = os.environ.get("RIOT_USER")
+    password = os.environ.get("RIOT_PASS")
+    if not user or not password:
+        print("set RIOT_USER and RIOT_PASS (values are never logged)", flush=True)
+        return EXIT_NO_CREDENTIALS, {"error": "missing credentials"}
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    out_root = Path(args.out) if args.out else ARTIFACT_ROOT / stamp
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    summary: dict = {
+        "stamp": stamp,
+        "mode": "submit" if args.submit else "capture-only",
+        "submit": bool(args.submit),
+        "headed": bool(args.headed),
+        "out": str(out_root),
+        "family": None,
+        "supported": False,
+        "solver": "",
+        "targets": 0,
+        "clicks": 0,
+        "token": False,
+        "passed": False,
+        "display_name": "",
+        "error": None,
+        "exit_code": EXIT_ERROR,
+    }
+
+    from playwright.sync_api import sync_playwright  # noqa: PLC0415
+
+    code = EXIT_ERROR
+    with sync_playwright() as playwright:
+        browser = launch_browser(playwright, headed=args.headed)
+        context = browser.new_context(
+            locale="en-US", viewport={"width": 1280, "height": 900}
+        )
+        page = context.new_page()
+        events: list[dict] = []
+        login_state: dict = {}
+        page.on("response", make_response_recorder(events, login_state=login_state))
+        try:
+            sign_in(page, user, password)
+            frame = wait_challenge(page, timeout=args.timeout)
+            if frame is None:
+                summary.update(
+                    {"error": "no challenge frame after sign-in", "exit_code": EXIT_NO_CHALLENGE}
+                )
+                print("no challenge frame after sign-in", flush=True)
+                code = EXIT_NO_CHALLENGE
+            else:
+                wait_board_ready(page, frame, timeout=max(4.0, float(args.timeout)))
+                # Give the canvas a beat to paint after its DOM node mounts;
+                # the 2D draw can land one frame after the spinner clears.
+                page.wait_for_timeout(1200)
+                result = run_challenge(
+                    page,
+                    frame,
+                    out_root,
+                    submit=args.submit,
+                    max_pages=args.max_pages,
+                )
+                write_json(out_root / "result.json", sanitize(result))
+                summary.update(
+                    {
+                        "family": result.get("family"),
+                        "supported": result.get("supported"),
+                        "solver": result.get("solver", ""),
+                        "targets": len(result.get("targets") or ()),
+                        "clicks": len(result.get("clicks") or ()),
+                        "token": bool(result.get("token")),
+                        "passed": bool(result.get("passed")),
+                        "reason": result.get("reason"),
+                        "error": result.get("error"),
+                        "exit_code": result.get("exit_code", EXIT_ERROR),
+                    }
+                )
+                if args.submit:
+                    login = wait_login_result(page, events, timeout=args.timeout)
+                    summary["login"] = login
+                    if login.get("has_success"):
+                        try:
+                            identity = fetch_display_name(context.request, login_state)
+                        except Exception as exc:  # noqa: BLE001
+                            identity = {
+                                "ok": False,
+                                "display_name": "",
+                                "game_name": "",
+                                "tag_line": "",
+                                "error": f"identity lookup crashed: {type(exc).__name__}",
+                            }
+                        summary["display_name"] = identity.get("display_name") or ""
+                        summary["account"] = {
+                            "game_name": identity.get("game_name") or "",
+                            "tag_line": identity.get("tag_line") or "",
+                        }
+                        summary["identity"] = {
+                            "ok": bool(identity.get("ok")),
+                            "stages": identity.get("stages") or {},
+                            "error": identity.get("error"),
+                        }
+                code = int(summary["exit_code"])
+        except Exception as exc:  # noqa: BLE001
+            summary.update({"error": repr(exc), "exit_code": EXIT_ERROR})
+            print(f"error: {exc!r}", flush=True)
+            code = EXIT_ERROR
+        finally:
+            login_state.clear()
+            try:
+                context.close()
+            finally:
+                browser.close()
+
+    write_json(out_root / "summary.json", sanitize(summary))
+    _print_summary(summary)
+    return code, summary
+
+
+def _print_summary(summary: dict) -> None:
+    mode = summary.get("mode", "capture-only")
+    family = summary.get("family") or "unsupported"
+    print(
+        f"[{mode}] family={family} supported={summary.get('supported')} "
+        f"solver={summary.get('solver') or '-'} targets={summary.get('targets')} "
+        f"clicks={summary.get('clicks')} token={summary.get('token')} "
+        f"passed={summary.get('passed')} exit={summary.get('exit_code')}",
+        flush=True,
+    )
+    if summary.get("display_name"):
+        print(f"  display name: {summary['display_name']}", flush=True)
+    reason = summary.get("reason")
+    if reason:
+        print(f"  board: {reason}", flush=True)
+    error = summary.get("error")
+    if error:
+        print(f"  error: {error}", flush=True)
+    if summary.get("out"):
+        print(f"  artifacts: {summary['out']}", flush=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    code, _summary = run_session(args)
+    return code
+
+
+__all__ = [
+    "BOARD_JS",
+    "CHROME",
+    "PRIMARY_SELECTOR",
+    "build_plan",
+    "canvas_page_box",
+    "canvas_point_to_page",
+    "challenge_open",
+    "classify_board",
+    "click_canvas_points",
+    "click_grid_tiles",
+    "drag_canvas_points",
+    "find_primary_button",
+    "human_click",
+    "human_drag",
+    "human_move",
+    "iframe_box",
+    "launch_browser",
+    "login_url",
+    "main",
+    "read_board",
+    "run_challenge",
+    "run_session",
+    "safe_url",
+    "sign_in",
+    "token_present",
+    "wait_challenge",
+    "wait_for_pass",
+    "wait_login_result",
+    "wait_odd_row_outcome",
+    "wait_primary_button",
+]

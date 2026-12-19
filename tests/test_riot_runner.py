@@ -1,0 +1,1785 @@
+"""Fast mocked tests for the Riot hCaptcha runner.
+
+No browser, no network: the Playwright page/frame objects are replaced with
+recording fakes and the solvers with deterministic stubs, so the whole
+capture-only vs ``--submit`` gating is exercised in milliseconds.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+import steamgen.riot.solvers as riot_solvers
+from steamgen.riot.board import (
+    FAMILY_ANIMAL,
+    FAMILY_ODD_ROW,
+    FAMILY_SHAPE_DRAG,
+    FAMILY_SIZE_GRID,
+    FAMILY_UNSUPPORTED,
+    board_advanced,
+    build_plan,
+    canvas_point_to_page,
+    classify_board,
+    extract_grid_urls,
+    parse_page_indicator,
+    prompt_direction,
+    sanitize,
+    strip_media,
+)
+from steamgen.riot.runner import (
+    AUTHORIZATION_URL,
+    EXIT_ERROR,
+    EXIT_NO_TARGETS,
+    EXIT_OK,
+    EXIT_SOLVER_UNAVAILABLE,
+    EXIT_UNSUPPORTED,
+    LOGIN_TOKEN_URL,
+    PRIMARY_SELECTOR,
+    USERINFO_URL,
+    canvas_page_box,
+    click_canvas_points,
+    display_name_from_userinfo,
+    drag_canvas_points,
+    fetch_display_name,
+    find_primary_button,
+    make_response_recorder,
+    read_board,
+    run_challenge,
+    wait_login_result,
+    wait_primary_button,
+)
+from steamgen.riot.solvers import (
+    DEFAULT_ANALYZERS,
+    SolverUnavailable,
+    analyze_odd_row_board,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+PROBE_DOM = (
+    ROOT
+    / "artifacts"
+    / "runs"
+    / "riot_probe"
+    / "20261218_234149"
+    / "attempt01_c01"
+    / "dom.json"
+)
+
+IFRAME = {"x": 100.0, "y": 50.0, "width": 520.0, "height": 570.0}
+
+
+# ---------------------------------------------------------------------------
+# Board fixtures
+# ---------------------------------------------------------------------------
+
+
+def task_boxes() -> list[dict]:
+    return [
+        {"x": 10.0 + 130.0 * (i % 3), "y": 130.0 + 130.0 * (i // 3), "w": 120.0, "h": 120.0}
+        for i in range(9)
+    ]
+
+
+def grid_board(prompt: str = "Click all items bigger than the reference object") -> dict:
+    return {
+        "url": "https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html#frame=challenge",
+        "prompt": prompt,
+        "tasks": [
+            {
+                "index": i,
+                "aria": f"Challenge Image {i + 1}",
+                "pressed": "false",
+                "rect": dict(box),
+                "bg": f"https://imgs3.hcaptcha.com/tip/tile{i + 1}.jpeg",
+                "inner_bg": "",
+            }
+            for i, box in enumerate(task_boxes())
+        ],
+        "reference": "https://imgs.hcaptcha.com/reference-object",
+        "canvas": None,
+        "buttons": [
+            {
+                "tag": "DIV",
+                "text": "Skip",
+                "aria": "Skip Challenge",
+                "cls": "button-submit button",
+                "disabled": False,
+                "rect": {"x": 306, "y": 551, "w": 84, "h": 39},
+            }
+        ],
+        "crumbs": 0,
+        "error_text": "",
+    }
+
+
+def shape_drag_board(prompt: str = "Move the vial into the empty slot matching its shape") -> dict:
+    return {
+        "url": "https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html#frame=challenge",
+        "prompt": prompt,
+        "tasks": [],
+        "reference": "",
+        "canvas": {
+            "rect": {"x": 10.0, "y": 10.0, "w": 500.0, "h": 470.0},
+            "iw": 1000,
+            "ih": 940,
+            "png": "data:image/png;base64,cGFnZTE=",
+        },
+        "buttons": [
+            {
+                "tag": "DIV",
+                "text": "Skip",
+                "aria": "Skip Challenge",
+                "cls": "button-submit button",
+                "disabled": False,
+                "rect": {"x": 426, "y": 521, "w": 84, "h": 39},
+            }
+        ],
+        "crumbs": 0,
+        "error_text": "",
+    }
+
+
+def animal_board(
+    png: str = "data:image/png;base64,cGFnZTE=", page_of: int = 1, pages: int = 2
+) -> dict:
+    return {
+        "url": "https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html#frame=challenge",
+        "prompt": "Click the animal with paws",
+        "tasks": [],
+        "reference": "",
+        "canvas": {
+            "rect": {"x": 10.0, "y": 10.0, "w": 500.0, "h": 470.0},
+            "iw": 1000,
+            "ih": 940,
+            "png": png,
+        },
+        "buttons": [
+            {
+                "tag": "DIV",
+                "text": "Skip",
+                "aria": f"Skip Challenge, page {page_of} of {pages}",
+                "cls": "button-submit button",
+                "disabled": False,
+                "rect": {"x": 426, "y": 521, "w": 84, "h": 39},
+            }
+        ],
+        "crumbs": pages,
+        "error_text": "Please try again. \u26a0",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fake Playwright objects
+# ---------------------------------------------------------------------------
+
+
+class FakeMouse:
+    def __init__(self, page: "FakePage") -> None:
+        self.page = page
+
+    def move(self, x, y, steps=None):
+        self.page.events.append(("move", float(x), float(y)))
+
+    def down(self):
+        self.page.events.append(("down",))
+
+    def up(self):
+        self.page.events.append(("up",))
+        self.page.ups += 1
+
+
+class FakePage:
+    def __init__(self, *, token_after: int | None = None) -> None:
+        self.events: list[tuple] = []
+        self.ups = 0
+        self.token_after = token_after
+        self.mouse = FakeMouse(self)
+        self.screenshots: list[str] = []
+        self.handlers: list[tuple] = []
+        self.url = "https://authenticate.riotgames.com/login"
+
+    def wait_for_timeout(self, ms):
+        self.events.append(("wait", int(ms)))
+
+    def evaluate(self, script, *args):
+        if "h-captcha-response" in script:
+            if self.token_after is not None and self.ups >= self.token_after:
+                return 200
+            return 0
+        raise AssertionError(f"unexpected page.evaluate: {script[:60]!r}")
+
+    def screenshot(self, path=None, **kwargs):
+        self.screenshots.append(str(path))
+        if path:
+            Path(path).write_bytes(b"")
+
+    def on(self, event, handler):
+        self.handlers.append((event, handler))
+
+    @property
+    def frames(self):
+        return []
+
+    # helpers
+    def mouse_downs(self) -> list[tuple]:
+        return [event for event in self.events if event[0] == "down"]
+
+    def mouse_moves(self) -> list[tuple]:
+        return [event for event in self.events if event[0] == "move"]
+
+
+class FakeLocator:
+    def __init__(self, items: list[dict]) -> None:
+        self.items = list(items)
+
+    def count(self) -> int:
+        return len(self.items)
+
+    def nth(self, index: int) -> "FakeLocator":
+        return FakeLocator([self.items[index]])
+
+    def bounding_box(self):
+        return dict(self.items[0]["bbox"]) if self.items else None
+
+    def inner_text(self) -> str:
+        return self.items[0].get("text", "") if self.items else ""
+
+    def get_attribute(self, name: str):
+        return (self.items[0].get("attrs") or {}).get(name) if self.items else None
+
+
+class FakeElement:
+    def __init__(self, box: dict, screenshots: list[str] | None = None) -> None:
+        self.box = box
+        self.screenshots = screenshots if screenshots is not None else []
+
+    def bounding_box(self):
+        return dict(self.box)
+
+    def screenshot(self, path=None, **kwargs):
+        if path:
+            self.screenshots.append(str(path))
+            Path(path).write_bytes(b"")
+
+
+def button_item(label: str, *, disabled: bool = False, aria: str | None = None) -> dict:
+    attrs = {}
+    if disabled:
+        attrs["aria-disabled"] = "true"
+    return {
+        "text": label,
+        "attrs": {"aria-label": label if aria is None else aria, **attrs},
+        "bbox": {"x": 426.0, "y": 521.0, "width": 84.0, "height": 39.0},
+    }
+
+
+class FakeFrame:
+    def __init__(self, page, board, *, button_provider=None, iframe=IFRAME) -> None:
+        self.page = page
+        self._board = board
+        self._board_index = 0
+        self.iframe = dict(iframe)
+        self.button_provider = button_provider or (lambda frame: [button_item("Skip")])
+        self.button_scans = 0
+        self.screenshot_paths: list[str] = []
+
+    def evaluate(self, script):
+        if isinstance(self._board, list):
+            index = min(self._board_index, len(self._board) - 1)
+            self._board_index += 1
+            return self._board[index]
+        return self._board
+
+    def locator(self, selector):
+        if selector == ".task":
+            # Playwright locator boxes are page-space, so the fake adds the
+            # iframe origin to the frame-local task rects.
+            return FakeLocator(
+                [
+                    {
+                        "bbox": {
+                            "x": IFRAME["x"] + box["x"],
+                            "y": IFRAME["y"] + box["y"],
+                            "width": box["w"],
+                            "height": box["h"],
+                        }
+                    }
+                    for box in task_boxes()
+                ]
+            )
+        if selector == PRIMARY_SELECTOR:
+            self.button_scans += 1
+            return FakeLocator(self.button_provider(self))
+        return FakeLocator([])
+
+    def frame_element(self):
+        return FakeElement(self.iframe, self.screenshot_paths)
+
+
+def skip_only(frame) -> list[dict]:
+    return [button_item("Skip", aria="Skip Challenge")]
+
+
+def skip_then(verify_label: str):
+    def provider(frame):
+        if frame.page.ups == 0:
+            return [button_item("Skip", aria="Skip Challenge")]
+        return [button_item(verify_label)]
+
+    return provider
+
+
+# ---------------------------------------------------------------------------
+# Classification / parsing
+# ---------------------------------------------------------------------------
+
+
+def test_classify_size_grid_family():
+    classification = classify_board(grid_board())
+    assert classification["family"] == FAMILY_SIZE_GRID
+    assert classification["supported"] is True
+    assert classification["direction"] == "bigger"
+    assert (classification["page"], classification["pages"]) == (1, 1)
+
+
+def test_classify_size_grid_smaller_prompt():
+    classification = classify_board(
+        grid_board("Click all items smaller than the reference object")
+    )
+    assert classification["family"] == FAMILY_SIZE_GRID
+    assert classification["direction"] == "smaller"
+
+
+def test_classify_animal_canvas_family_and_pages():
+    classification = classify_board(animal_board())
+    assert classification["family"] == FAMILY_ANIMAL
+    assert classification["supported"] is True
+    assert (classification["page"], classification["pages"]) == (1, 2)
+
+
+def test_classify_unsupported_grid_prompt():
+    classification = classify_board(grid_board("Click all items related to sports"))
+    assert classification["family"] == FAMILY_UNSUPPORTED
+    assert classification["supported"] is False
+    assert "size-comparison" in classification["reason"]
+
+
+def test_classify_unsupported_empty_board():
+    classification = classify_board({})
+    assert classification["family"] == FAMILY_UNSUPPORTED
+    assert classification["supported"] is False
+
+
+def test_classify_unsupported_grid_without_reference():
+    board = grid_board()
+    board["reference"] = ""
+    classification = classify_board(board)
+    assert classification["family"] == FAMILY_UNSUPPORTED
+    assert "reference" in classification["reason"]
+
+
+def test_classify_unsupported_tiny_canvas():
+    board = animal_board()
+    board["canvas"]["rect"] = {"x": 10, "y": 10, "w": 200, "h": 150}
+    board["canvas"]["iw"] = 400
+    board["canvas"]["ih"] = 300
+    assert classify_board(board)["family"] == FAMILY_UNSUPPORTED
+
+
+def test_prompt_direction():
+    assert prompt_direction("Click all items bigger than the reference object") == "bigger"
+    assert prompt_direction("Click all items smaller than the reference object") == "smaller"
+    assert prompt_direction("Click the animal with paws") == ""
+
+
+def test_parse_page_indicator():
+    assert parse_page_indicator("", [{"aria": "Skip Challenge, page 2 of 3"}]) == (2, 3)
+    assert parse_page_indicator("click things, page 1 of 2") == (1, 2)
+    assert parse_page_indicator("", [], 4) == (1, 4)
+    assert parse_page_indicator("no pages here") == (1, 1)
+
+
+# ---------------------------------------------------------------------------
+# Grid image extraction
+# ---------------------------------------------------------------------------
+
+
+def test_extract_grid_urls_from_probe_dom_json():
+    if not PROBE_DOM.is_file():
+        pytest.skip("riot_probe dom.json fixture is not present")
+    payload = json.loads(PROBE_DOM.read_text(encoding="utf8"))
+    urls = extract_grid_urls(payload)
+    assert urls["complete"] is True
+    assert urls["source"] == "media"
+    assert len(urls["tiles"]) == 9
+    assert len(set(urls["tiles"])) == 9
+    assert urls["reference"].startswith("https://imgs.hcaptcha.com/")
+    assert all(url.startswith("https://imgs3.hcaptcha.com/tip/") for url in urls["tiles"])
+
+    # DOM order must follow "Challenge Image N", not the media array order.
+    first_tile = next(
+        item
+        for item in payload["media"]
+        if (item.get("rect") or {}).get("x") == 10
+        and (item.get("rect") or {}).get("y") == 130
+    )
+    assert first_tile["bg"].strip('url(")') == urls["tiles"][0]
+
+
+def test_extract_grid_urls_handles_task_style_and_data_uri():
+    payload = {
+        "tasks": [
+            {
+                "aria": f"Challenge Image {i + 1}",
+                "bg": "",
+                "inner_bg": f'url("https://imgs3.hcaptcha.com/tip/tile{i + 1}.jpeg")',
+            }
+            for i in range(9)
+        ],
+        "reference": 'url("data:image/png;base64,AAAA") 50% 50% / 90px 90px',
+    }
+    urls = extract_grid_urls(payload)
+    assert urls["complete"] is True
+    assert urls["tiles"][3] == "https://imgs3.hcaptcha.com/tip/tile4.jpeg"
+    assert urls["reference"].startswith("data:image/png;base64,")
+
+
+def test_extract_grid_urls_incomplete_without_reference():
+    payload = {
+        "tasks": [{"aria": f"Challenge Image {i + 1}", "bg": "https://x/t.jpeg"} for i in range(9)],
+        "reference": "",
+    }
+    assert extract_grid_urls(payload)["complete"] is False
+
+
+# ---------------------------------------------------------------------------
+# Coordinate mapping
+# ---------------------------------------------------------------------------
+
+
+def test_canvas_point_to_page_formula():
+    rect = {"x": 10.0, "y": 10.0, "w": 500.0, "h": 470.0}
+    assert canvas_point_to_page(rect, IFRAME, 0, 0) == (110.0, 60.0)
+    assert canvas_point_to_page(rect, IFRAME, 1000, 940) == (610.0, 530.0)
+
+    x, y = canvas_point_to_page(rect, IFRAME, 692, 632)
+    assert x == pytest.approx(110.0 + 346.0)
+    assert y == pytest.approx(60.0 + 316.0)
+
+    # x and y scale independently: CSS box 500x470 over a 1000x940 backing.
+    x, y = canvas_point_to_page(rect, {"x": 0.0, "y": 0.0}, 500, 470)
+    assert (x, y) == (260.0, 245.0)
+
+
+def test_canvas_page_box_uses_iframe_offset():
+    page = FakePage()
+    frame = FakeFrame(page, animal_board())
+    box = canvas_page_box(frame, animal_board())
+    assert box is not None
+    assert box["mapped"] is True
+    assert box["iframe"]["x"] == IFRAME["x"]
+    assert box["rect"]["w"] == 500.0
+
+
+def test_click_canvas_points_maps_into_page_space():
+    page = FakePage()
+    frame = FakeFrame(page, animal_board())
+    box = canvas_page_box(frame, animal_board())
+    clicks = click_canvas_points(page, box, [[500.0, 470.0]])
+    assert clicks[0]["page"] == [360.0, 295.0]
+    assert page.mouse_downs()
+    assert page.mouse_moves()[-1][1:] == pytest.approx((360.0, 295.0))
+
+
+# ---------------------------------------------------------------------------
+# Button gating
+# ---------------------------------------------------------------------------
+
+
+def test_find_primary_button_never_returns_skip():
+    page = FakePage()
+    frame = FakeFrame(page, grid_board(), button_provider=skip_only)
+    assert find_primary_button(frame) is None
+
+
+def test_find_primary_button_prefers_verify_over_skip():
+    page = FakePage()
+    frame = FakeFrame(
+        page,
+        grid_board(),
+        button_provider=lambda f: [
+            button_item("Skip", aria="Skip Challenge"),
+            button_item("Verify"),
+        ],
+    )
+    button = find_primary_button(frame)
+    assert button is not None
+    assert button["label"] == "Verify"
+    assert button["index"] == 1
+
+
+def test_find_primary_button_ignores_disabled():
+    page = FakePage()
+    frame = FakeFrame(
+        page, grid_board(), button_provider=lambda f: [button_item("Verify", disabled=True)]
+    )
+    assert find_primary_button(frame) is None
+
+
+def test_wait_primary_button_waits_for_label_change():
+    page = FakePage()
+    frame = FakeFrame(page, grid_board(), button_provider=skip_then("Verify"))
+    assert find_primary_button(frame) is None
+    page.ups = 1  # tiles have been clicked
+    button = wait_primary_button(page, frame, timeout_ms=500, poll_ms=100)
+    assert button is not None
+    assert button["label"] == "Verify"
+
+
+# ---------------------------------------------------------------------------
+# read_board / artifact hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_read_board_normalises_geometry_and_strips_secrets():
+    raw = {
+        "url": "https://x/hcaptcha.html#frame=challenge",
+        "prompt": "Click all items bigger than the reference object",
+        "tasks": [
+            {
+                "index": i,
+                "aria": f"Challenge Image {i + 1}",
+                "rect": {"x": 10, "y": 130, "w": 120, "h": 120},
+                "bg": 'url("https://imgs3.hcaptcha.com/tip/t.jpeg")',
+                "inner_bg": "",
+            }
+            for i in range(9)
+        ],
+        "reference": 'url("https://imgs.hcaptcha.com/ref")',
+        "canvas": None,
+        "buttons": [],
+        "crumbs": 0,
+        "error_text": "",
+    }
+    page = FakePage()
+    frame = FakeFrame(page, raw)
+    board = read_board(frame)
+    assert board["tasks"][0]["rect"]["w"] == 120.0
+    assert board["reference"] == "https://imgs.hcaptcha.com/ref"
+    assert board["tasks"][0]["bg"] == "https://imgs3.hcaptcha.com/tip/t.jpeg"
+
+
+def test_strip_media_and_sanitize_drop_pixels():
+    board = animal_board()
+    stripped = strip_media(board)
+    assert "png" not in stripped["canvas"]
+    detail = {"png": "data:image/png;base64," + "A" * 200, "points": [[1, 2]]}
+    clean = sanitize(detail)
+    assert "png" not in clean
+    assert clean["points"] == [[1, 2]]
+
+
+# ---------------------------------------------------------------------------
+# Capture-only gating
+# ---------------------------------------------------------------------------
+
+
+def test_capture_only_never_clicks_grid(tmp_path):
+    page = FakePage()
+    frame = FakeFrame(page, grid_board(), button_provider=skip_only)
+    calls: list[str] = []
+
+    def analyzer(board, out_dir):
+        calls.append(board["prompt"])
+        return {"family": FAMILY_SIZE_GRID, "selected": [1, 4, 7], "detail": {"selected": [1, 4, 7]}}
+
+    result = run_challenge(
+        page, frame, tmp_path, submit=False, analyzers={FAMILY_SIZE_GRID: analyzer}
+    )
+
+    assert result["exit_code"] == EXIT_OK
+    assert result["clicks"] == []
+    assert calls and calls[0].startswith("Click all items bigger")
+    assert not any(event[0] in ("down", "up") for event in page.events)
+    assert frame.button_scans == 0
+
+    plan = json.loads((tmp_path / "plan.json").read_text(encoding="utf8"))
+    assert plan["supported"] is True
+    assert plan["submit"] is False
+    assert plan["targets"] == [1, 4, 7]
+    assert [action["index"] for action in plan["actions"]] == [1, 4, 7]
+    # tile 1 centre = iframe(100,50) + task rect (140,130) + 60
+    assert plan["actions"][0]["center_page"] == [300.0, 240.0]
+    assert (tmp_path / "analysis.json").is_file()
+    assert (tmp_path / "page.png").is_file()
+    assert (tmp_path / "frame.png").is_file()
+    board_json = (tmp_path / "board.json").read_text(encoding="utf8")
+    assert "data:image" not in board_json
+
+
+def test_capture_only_canvas_plan_maps_points(tmp_path):
+    page = FakePage()
+    frame = FakeFrame(page, animal_board(), button_provider=skip_only)
+
+    def analyzer(board, out_dir):
+        return {"family": FAMILY_ANIMAL, "points": [[500.0, 470.0]], "detail": {"points": [[500.0, 470.0]]}}
+
+    result = run_challenge(
+        page, frame, tmp_path, submit=False, analyzers={FAMILY_ANIMAL: analyzer}
+    )
+
+    assert result["exit_code"] == EXIT_OK
+    assert not any(event[0] in ("down", "up") for event in page.events)
+    plan = json.loads((tmp_path / "plan.json").read_text(encoding="utf8"))
+    assert plan["pages"] == 2
+    assert plan["actions"][0]["point"] == [500.0, 470.0]
+    assert plan["actions"][0]["page"] == [360.0, 295.0]
+    assert any("2 pages" in note for note in plan["notes"])
+    assert (tmp_path / "canvas.png").read_bytes() == b"page1"
+
+
+# ---------------------------------------------------------------------------
+# Submit path
+# ---------------------------------------------------------------------------
+
+
+def test_submit_grid_clicks_tiles_and_verify_once(tmp_path):
+    page = FakePage(token_after=4)
+    frame = FakeFrame(page, grid_board(), button_provider=skip_then("Verify"))
+
+    def analyzer(board, out_dir):
+        return {"family": FAMILY_SIZE_GRID, "selected": [1, 4, 7], "detail": {}}
+
+    result = run_challenge(
+        page, frame, tmp_path, submit=True, analyzers={FAMILY_SIZE_GRID: analyzer}
+    )
+
+    assert result["exit_code"] == EXIT_OK
+    assert result["token"] is True
+    assert result["passed"] is True
+    assert len(page.mouse_downs()) == 4  # 3 tiles + exactly one Verify
+    assert len(result["pages"]) == 1
+    assert result["pages"][0]["button"] == "Verify"
+    assert [click["index"] for click in result["clicks"]] == [1, 4, 7]
+
+    # Each selected tile was clicked inside its page-space rectangle.
+    moves = page.mouse_moves()
+    for index in (1, 4, 7):
+        rect = task_boxes()[index]
+        left = IFRAME["x"] + rect["x"]
+        top = IFRAME["y"] + rect["y"]
+        assert any(
+            left <= x <= left + rect["w"] and top <= y <= top + rect["h"]
+            for _, x, y in moves
+        ), index
+
+    plan = json.loads((tmp_path / "plan.json").read_text(encoding="utf8"))
+    assert plan["button"]["label"] == "Verify"
+    assert plan["button"]["clicked"] is not None
+
+
+def test_submit_canvas_two_pages_solves_twice(tmp_path):
+    page = FakePage(token_after=4)
+    boards = [animal_board(png="data:image/png;base64,cGFnZTE="), animal_board(png="data:image/png;base64,cGFnZTI=")]
+    frame = FakeFrame(
+        page,
+        boards,
+        button_provider=lambda f: [button_item("Skip")]
+        if page.ups == 0
+        else [button_item("Next" if page.ups == 1 else "Verify")],
+    )
+    analysed: list[str] = []
+
+    def analyzer(board, out_dir):
+        analysed.append(board["canvas"]["png"])
+        point = [[100.0, 300.0]] if len(analysed) == 1 else [[200.0, 400.0]]
+        return {"family": FAMILY_ANIMAL, "points": point, "detail": {"points": point}}
+
+    result = run_challenge(
+        page,
+        frame,
+        tmp_path,
+        submit=True,
+        analyzers={FAMILY_ANIMAL: analyzer},
+        max_pages=2,
+    )
+
+    assert result["exit_code"] == EXIT_OK
+    assert len(analysed) == 2
+    assert analysed[0] != analysed[1]
+    assert [page_info["button"] for page_info in result["pages"]] == ["Next", "Verify"]
+    assert len(page.mouse_downs()) == 4  # point+Next, point+Verify
+    assert result["pages"][1]["points"] == [[200.0, 400.0]]
+    assert result["token"] is True
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed paths
+# ---------------------------------------------------------------------------
+
+
+def test_unsupported_family_fails_closed_without_clicks(tmp_path):
+    page = FakePage()
+    frame = FakeFrame(
+        page, grid_board("Click all items related to sports"), button_provider=skip_only
+    )
+    result = run_challenge(page, frame, tmp_path, submit=True, analyzers={})
+
+    assert result["exit_code"] == EXIT_UNSUPPORTED
+    assert not page.mouse_downs()
+    plan = json.loads((tmp_path / "plan.json").read_text(encoding="utf8"))
+    assert plan["supported"] is False
+    assert "size-comparison" in " ".join(plan["notes"])
+
+
+def test_no_targets_fails_closed_without_clicks(tmp_path):
+    page = FakePage()
+    frame = FakeFrame(page, grid_board(), button_provider=skip_then("Verify"))
+
+    def analyzer(board, out_dir):
+        return {"family": FAMILY_SIZE_GRID, "selected": [], "detail": {"selected": []}}
+
+    result = run_challenge(
+        page, frame, tmp_path, submit=True, analyzers={FAMILY_SIZE_GRID: analyzer}
+    )
+
+    assert result["exit_code"] == EXIT_NO_TARGETS
+    assert not page.mouse_downs()
+    assert frame.button_scans == 0
+
+
+def test_solver_unavailable_fails_closed(tmp_path):
+    page = FakePage()
+    frame = FakeFrame(page, grid_board(), button_provider=skip_then("Verify"))
+
+    def analyzer(board, out_dir):
+        raise SolverUnavailable("size_grid solver unavailable: ImportError")
+
+    result = run_challenge(
+        page, frame, tmp_path, submit=True, analyzers={FAMILY_SIZE_GRID: analyzer}
+    )
+
+    assert result["exit_code"] == EXIT_SOLVER_UNAVAILABLE
+    assert not page.mouse_downs()
+    plan = json.loads((tmp_path / "plan.json").read_text(encoding="utf8"))
+    assert plan["supported"] is False
+    assert "unavailable" in " ".join(plan["notes"])
+
+
+def test_missing_verify_button_never_clicks_skip(tmp_path):
+    page = FakePage()
+    frame = FakeFrame(page, grid_board(), button_provider=skip_only)
+
+    def analyzer(board, out_dir):
+        return {"family": FAMILY_SIZE_GRID, "selected": [2], "detail": {}}
+
+    result = run_challenge(
+        page, frame, tmp_path, submit=True, analyzers={FAMILY_SIZE_GRID: analyzer}
+    )
+
+    assert result["exit_code"] != EXIT_OK
+    assert "Skip" in result["error"]
+    # one tile click happened, but no Skip/Verify press
+    assert len(page.mouse_downs()) == 1
+    assert all(click["kind"] == "tile" for click in result["clicks"])
+
+
+# ---------------------------------------------------------------------------
+# Plan builder edge cases
+# ---------------------------------------------------------------------------
+
+
+def test_build_plan_drops_invalid_tile_indices():
+    board = grid_board()
+    classification = classify_board(board)
+    plan = build_plan(
+        board, classification, {"selected": [0, 9, -1, "x", 3]}, submit=False
+    )
+    assert plan["targets"] == [0, 3]
+    assert [action["index"] for action in plan["actions"]] == [0, 3]
+
+
+# ---------------------------------------------------------------------------
+# Login response capture / display name (in-memory only)
+# ---------------------------------------------------------------------------
+
+
+class FakeResponse:
+    def __init__(self, url, status=200, method="PUT", data=None, *, raise_json=False):
+        self.url = url
+        self.status = status
+        self.request = type("Req", (), {"method": method})()
+        self._data = data
+        self._raise_json = raise_json
+
+    def json(self):
+        if self._raise_json:
+            raise ValueError("no json")
+        return self._data
+
+
+def test_response_recorder_keeps_login_token_out_of_events():
+    events: list[dict] = []
+    state: dict = {}
+    recorder = make_response_recorder(events, login_state=state)
+    secret_token = "SECRET-LOGIN-TOKEN-123"
+    recorder(
+        FakeResponse(
+            "https://authenticate.riotgames.com/api/v1/login",
+            status=200,
+            method="PUT",
+            data={"type": "response", "success": {"login_token": secret_token}},
+        )
+    )
+    recorder(
+        FakeResponse(
+            "https://authenticate.riotgames.com/api/v1/login",
+            status=200,
+            method="GET",
+            data={"type": "auth"},
+        )
+    )
+    recorder(
+        FakeResponse("https://authenticate.riotgames.com/api/v1/other", status=200)
+    )
+    assert len(events) == 2
+    assert events[0] == {
+        "path": "/api/v1/login",
+        "status": 200,
+        "method": "PUT",
+        "has_success": True,
+    }
+    assert events[1]["method"] == "GET"
+    assert events[1]["has_success"] is False
+    # token lives only in the caller-owned in-memory state
+    assert state["login_token"] == secret_token
+    assert secret_token not in json.dumps(events)
+
+
+def test_response_recorder_ignores_unparseable_or_failed_login():
+    events: list[dict] = []
+    state: dict = {}
+    recorder = make_response_recorder(events, login_state=state)
+    recorder(
+        FakeResponse(
+            "https://authenticate.riotgames.com/api/v1/login",
+            status=200,
+            method="PUT",
+            raise_json=True,
+        )
+    )
+    recorder(
+        FakeResponse(
+            "https://authenticate.riotgames.com/api/v1/login",
+            status=200,
+            method="PUT",
+            data={"type": "response", "error": {"captcha": "invalid"}},
+        )
+    )
+    assert state == {}
+    assert [e["has_success"] for e in events] == [False, False]
+
+
+def test_wait_login_result_reports_put_success():
+    class P:
+        url = "https://authenticate.riotgames.com/login"
+
+        def wait_for_timeout(self, ms):
+            pass
+
+    events = [
+        {"path": "/api/v1/login", "status": 200, "method": "GET", "has_success": False},
+        {
+            "path": "/api/v1/login",
+            "status": 200,
+            "method": "PUT",
+            "has_success": True,
+            "login_token": "NEVER-SURFACES",
+        },
+    ]
+    result = wait_login_result(P(), events)
+    assert result["posted"] is True
+    assert result["status"] == 200
+    assert result["method"] == "PUT"
+    assert result["has_success"] is True
+    assert "login_token" not in json.dumps(result)
+
+
+def test_display_name_from_userinfo_prefers_acct_fields():
+    data = {
+        "acct": {
+            "game_name": "HiddenFox",
+            "tag_line": "NA1",
+            "email": "private@example.com",
+            "puuid": "p",
+        },
+        "sub": "x",
+    }
+    assert display_name_from_userinfo(data) == {
+        "game_name": "HiddenFox",
+        "tag_line": "NA1",
+        "display_name": "HiddenFox#NA1",
+    }
+    assert display_name_from_userinfo({"game_name": "Solo"}) == {
+        "game_name": "Solo",
+        "tag_line": "",
+        "display_name": "Solo",
+    }
+    assert display_name_from_userinfo({"acct": {"email": "x@y"}}) is None
+    assert display_name_from_userinfo(None) is None
+
+
+class FakeApiResponse:
+    def __init__(self, status=200, data=None):
+        self.status = status
+        self._data = data
+
+    def json(self):
+        if self._data is None:
+            raise ValueError("no json")
+        return self._data
+
+
+class FakeRequestClient:
+    def __init__(self, *, authorize_uri=True, userinfo=None):
+        self.calls: list[dict] = []
+        self.authorize_uri = authorize_uri
+        self.userinfo = userinfo if userinfo is not None else {
+            "acct": {"game_name": "HiddenFox", "tag_line": "NA1"}
+        }
+
+    def post(self, url, *, data=None, headers=None, timeout=None):
+        self.calls.append({"url": url, "data": data, "headers": headers or {}})
+        if url == LOGIN_TOKEN_URL:
+            return FakeApiResponse(200, {"ok": True})
+        if url == AUTHORIZATION_URL:
+            if not self.authorize_uri:
+                return FakeApiResponse(200, {"type": "auth"})
+            uri = (
+                "http://localhost/redirect#access_token=SECRET-ACCESS"
+                "&id_token=SECRET-ID&expires_in=3600&scope=openid"
+            )
+            return FakeApiResponse(
+                200, {"type": "response", "response": {"parameters": {"uri": uri}}}
+            )
+        if url == USERINFO_URL:
+            return FakeApiResponse(200, self.userinfo)
+        raise AssertionError(f"unexpected url {url}")
+
+
+def test_fetch_display_name_uses_and_drops_login_token():
+    client = FakeRequestClient()
+    state = {"login_token": "ONE-TIME-TOKEN"}
+    identity = fetch_display_name(client, state)
+    assert identity["ok"] is True
+    assert identity["display_name"] == "HiddenFox#NA1"
+    assert identity["stages"] == {
+        "login_token_status": 200,
+        "authorization_status": 200,
+        "userinfo_status": 200,
+    }
+    assert state["login_token"] is None
+    # login token was sent only to login-token; bearer only to userinfo
+    urls = [c["url"] for c in client.calls]
+    assert urls == [LOGIN_TOKEN_URL, AUTHORIZATION_URL, USERINFO_URL]
+    assert client.calls[0]["data"]["login_token"] == "ONE-TIME-TOKEN"
+    assert "Authorization" not in client.calls[0]["headers"]
+    assert client.calls[2]["headers"]["Authorization"] == "Bearer SECRET-ACCESS"
+    # nothing secret is present in the returned summary
+    dumped = json.dumps(identity)
+    assert "ONE-TIME-TOKEN" not in dumped
+    assert "SECRET-ACCESS" not in dumped
+    assert "SECRET-ID" not in dumped
+    assert "HiddenFox#NA1" in dumped
+
+
+def test_fetch_display_name_fails_closed_without_token():
+    client = FakeRequestClient(authorize_uri=False)
+    identity = fetch_display_name(client, {"login_token": "T"})
+    assert identity["ok"] is False
+    assert identity["display_name"] == ""
+    assert identity["error"] == "authorization did not return a token"
+    assert identity["stages"]["authorization_status"] == 200
+    assert all(c["url"] != USERINFO_URL for c in client.calls)
+
+
+def test_fetch_display_name_handles_missing_userinfo_name():
+    client = FakeRequestClient(userinfo={"acct": {"email": "hidden@example.com"}})
+    identity = fetch_display_name(client, {})
+    assert identity["ok"] is False
+    assert identity["display_name"] == ""
+    assert identity["error"] == "userinfo did not include a display name"
+    assert "hidden@example.com" not in json.dumps(identity)
+
+
+# ---------------------------------------------------------------------------
+# Shape-drag ("Move the vial into the empty slot matching its shape")
+# ---------------------------------------------------------------------------
+
+
+def shape_analyzer(board=None, out_dir=None):
+    return {
+        "family": FAMILY_SHAPE_DRAG,
+        "drag": {"from": [237.0, 432.0], "to": [538.0, 379.0]},
+        "detail": {"chosen_bbox": [493, 344, 95, 180], "iou_margin": 0.16},
+    }
+
+
+def test_classify_shape_drag_family():
+    board = shape_drag_board()
+    result = classify_board(board)
+    assert result["family"] == FAMILY_SHAPE_DRAG
+    assert result["supported"] is True
+    assert result["reason"] == "drag the movable object into the matching empty slot"
+
+
+def test_shape_drag_capture_only_records_plan_without_mouse(tmp_path):
+    page = FakePage()
+    frame = FakeFrame(page, shape_drag_board(), button_provider=skip_only)
+    result = run_challenge(
+        page,
+        frame,
+        tmp_path,
+        submit=False,
+        analyzers={FAMILY_SHAPE_DRAG: shape_analyzer},
+    )
+    assert result["exit_code"] == EXIT_OK
+    assert result["family"] == FAMILY_SHAPE_DRAG
+    assert result["solver"] == "shape_drag"
+    assert result["targets"] == [[538.0, 379.0]]
+    assert result["clicks"] == []
+    assert not page.mouse_downs()
+    plan = json.loads((tmp_path / "plan.json").read_text(encoding="utf8"))
+    assert plan["drag"] == {"from": [237.0, 432.0], "to": [538.0, 379.0]}
+    action = plan["actions"][0]
+    assert action["kind"] == "drag"
+    assert action["page_from"] == [228.5, 276.0]
+    assert action["page_to"] == [379.0, 249.5]
+
+
+def test_shape_drag_submit_drags_once_then_clicks_verify(tmp_path):
+    page = FakePage(token_after=2)
+    frame = FakeFrame(
+        page,
+        shape_drag_board(),
+        button_provider=skip_then("Verify"),
+    )
+    result = run_challenge(
+        page,
+        frame,
+        tmp_path,
+        submit=True,
+        analyzers={FAMILY_SHAPE_DRAG: shape_analyzer},
+    )
+    assert result["exit_code"] == EXIT_OK
+    assert result["passed"] is True
+    assert result["token"] is True
+    assert len(result["clicks"]) == 1
+    drag = result["clicks"][0]
+    assert drag["kind"] == "drag"
+    assert drag["from"] == [237.0, 432.0]
+    assert drag["to"] == [538.0, 379.0]
+    assert result["pages"][0]["button"] == "Verify"
+
+    # One press for the drag and one for Verify; never Skip.
+    downs = page.mouse_downs()
+    assert len(downs) == 2
+    events = page.events
+    down_indices = [i for i, e in enumerate(events) if e[0] == "down"]
+    up_indices = [i for i, e in enumerate(events) if e[0] == "up"]
+    first_down, first_up = down_indices[0], up_indices[0]
+    # The drag releases at the mapped target page coordinates.
+    release_moves = [
+        e for e in events[first_down:first_up] if e[0] == "move"
+    ]
+    assert release_moves[-1][1:] == (379.0, 249.5)
+    assert len(release_moves) >= 18
+    # The only post-drag button press is Verify (the initial Skip was never clicked).
+    assert frame.button_provider(frame)[0]["text"] == "Verify"
+
+
+def test_shape_drag_missing_endpoint_fails_closed(tmp_path):
+    page = FakePage()
+    frame = FakeFrame(page, shape_drag_board(), button_provider=skip_only)
+
+    def analyzer(board, out_dir):
+        return {"family": FAMILY_SHAPE_DRAG, "drag": {}, "detail": {}}
+
+    result = run_challenge(
+        page,
+        frame,
+        tmp_path,
+        submit=True,
+        analyzers={FAMILY_SHAPE_DRAG: analyzer},
+    )
+    assert result["exit_code"] == EXIT_NO_TARGETS
+    assert not page.mouse_downs()
+
+
+def test_drag_canvas_points_maps_both_ends():
+    page = FakePage()
+    box = {
+        "rect": {"x": 10.0, "y": 10.0, "w": 500.0, "h": 470.0},
+        "iframe": {"x": 100.0, "y": 50.0, "width": 520.0, "height": 570.0},
+        "iw": 1000.0,
+        "ih": 940.0,
+    }
+    drag = drag_canvas_points(page, box, [100.0, 200.0], [800.0, 600.0])
+    assert drag == {
+        "kind": "drag",
+        "from": [100.0, 200.0],
+        "to": [800.0, 600.0],
+        "page_from": [160.0, 160.0],
+        "page_to": [510.0, 360.0],
+    }
+    assert len(page.mouse_downs()) == 1
+    mouse_events = [e for e in page.events if e[0] in ("down", "up", "move")]
+    assert mouse_events[-1] == ("up",)
+
+
+# ---------------------------------------------------------------------------
+# Odd-row ("Click the object that is different from its row")
+# ---------------------------------------------------------------------------
+
+ODD_ROW_BOARD_JSON = (
+    ROOT
+    / "artifacts"
+    / "runs"
+    / "riot_solve"
+    / "20261219_123740"
+    / "board.json"
+)
+ODD_ROW_PROMPT = "Click the object that is different from its row"
+# Page-local canvas-backing points returned by the (stubbed) odd-row solver.
+# Each page has a single odd object, so there is exactly one click per page.
+ODD_ROW_POINTS = [[250.0, 120.0]]
+ODD_ROW_POINTS_PAGE2 = [[750.0, 350.0]]
+
+
+def odd_row_board(
+    *,
+    png: str = "data:image/png;base64,cGFnZTE=",
+    page_of: int = 1,
+    pages: int = 2,
+    prompt: str = ODD_ROW_PROMPT,
+) -> dict:
+    """Captured odd-row page shape: large canvas, Skip-only footer, no tasks."""
+    return {
+        "url": "https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html#frame=challenge",
+        "prompt": prompt,
+        "tasks": [],
+        "reference": "",
+        "canvas": {
+            "rect": {"x": 10.0, "y": 10.0, "w": 500.0, "h": 470.0},
+            "iw": 1000,
+            "ih": 940,
+            "png": png,
+        },
+        "buttons": [
+            {
+                "tag": "DIV",
+                "text": "Skip",
+                "aria": f"Skip Challenge, page {page_of} of {pages}",
+                "title": f"Skip Challenge, page {page_of} of {pages}",
+                "cls": "button-submit button",
+                "disabled": False,
+                "rect": {"x": 426, "y": 521, "w": 84, "h": 39},
+            },
+            {
+                "tag": "DIV",
+                "text": "EN",
+                "aria": "EN - English, Select a language",
+                "title": "",
+                "cls": "button",
+                "disabled": False,
+                "rect": {"x": 10, "y": 490, "w": 26, "h": 16},
+            },
+            {
+                "tag": "BUTTON",
+                "text": "",
+                "aria": "About hCaptcha & Accessibility Options",
+                "title": "About hCaptcha & Accessibility Options",
+                "cls": "button",
+                "disabled": False,
+                "rect": {"x": 10, "y": 520.5, "w": 37, "h": 37},
+            },
+            {
+                "tag": "A",
+                "text": "",
+                "aria": "",
+                "title": "hCaptcha logo, opens new window with more information",
+                "cls": "hcaptcha-logo",
+                "disabled": False,
+                "rect": {"x": 244, "y": 521, "w": 35, "h": 35},
+            },
+        ],
+        "crumbs": pages,
+        "error_text": "Please try again. \u26a0\ufe0f",
+    }
+
+
+def odd_row_analyzer(board=None, out_dir=None):
+    return {
+        "family": FAMILY_ODD_ROW,
+        "points": [list(point) for point in ODD_ROW_POINTS],
+        "rows": [{"row": index, "odd_index": 1} for index in range(4)],
+        "detail": {"rows": 4, "page_prompt": (board or {}).get("prompt", "")},
+    }
+
+
+class OddRowFrame(FakeFrame):
+    """Stateful fake odd-row canvas: the page advances after its odd click.
+
+    ``page.ups`` (one per mouse release) drives the state, mirroring how real
+    hCaptcha swaps the canvas after the single odd-object click.  ``verify_pages``
+    lists 0-based pages that show a Verify/Next button once their click is done;
+    every other page (like captured odd-row page 1) only shows Skip.
+    """
+
+    def __init__(
+        self,
+        page,
+        boards,
+        *,
+        advance_after: int = 1,
+        auto_advance: bool = True,
+        verify_pages=(),
+        verify_labels=None,
+        iframe=IFRAME,
+    ) -> None:
+        super().__init__(page, boards[0], iframe=iframe)
+        self.boards = list(boards)
+        self.page_index = 0
+        self.page_start_ups = 0
+        self.advance_after = advance_after
+        self.auto_advance = auto_advance
+        self.verify_pages = set(verify_pages)
+        self.verify_labels = dict(verify_labels or {})
+        self.reads = 0
+        self.button_provider = self._buttons
+
+    def page_clicks(self) -> int:
+        return self.page.ups - self.page_start_ups
+
+    def _sync(self) -> None:
+        if not self.auto_advance:
+            return
+        if self.page_clicks() < self.advance_after:
+            return
+        if self.page_index + 1 < len(self.boards):
+            self.page_index += 1
+            self.page_start_ups = self.page.ups
+
+    def evaluate(self, script):
+        self.reads += 1
+        self._sync()
+        # Copy so one read can never mutate the stored page.
+        return json.loads(json.dumps(self.boards[self.page_index]))
+
+    def _buttons(self, frame):
+        if (
+            self.page_index in self.verify_pages
+            and self.page_clicks() >= self.advance_after
+        ):
+            label = self.verify_labels.get(self.page_index, "Verify")
+            verify = button_item(label)
+            # Distinct bbox (x 300..390) so a Verify click is distinguishable
+            # from a Skip click (x 426..510, y 521..560).
+            verify["bbox"] = {"x": 300.0, "y": 521.0, "width": 90.0, "height": 39.0}
+            return [button_item("Skip", aria="Skip Challenge"), verify]
+        return [
+            button_item(
+                "Skip",
+                aria=(
+                    f"Skip Challenge, page {self.page_index + 1} of "
+                    f"{len(self.boards)}"
+                ),
+            )
+        ]
+
+
+def click_positions(page: FakePage) -> list[tuple[float, float]]:
+    """Page-space coordinates of each mouse press (the preceding move)."""
+    positions: list[tuple[float, float]] = []
+    last_move: tuple[float, float] | None = None
+    for event in page.events:
+        if event[0] == "move":
+            last_move = (event[1], event[2])
+        elif event[0] == "down" and last_move is not None:
+            positions.append(last_move)
+    return positions
+
+
+def in_skip_box(point: tuple[float, float]) -> bool:
+    x, y = point
+    return 426.0 <= x <= 510.0 and 521.0 <= y <= 560.0
+
+
+# --- classification / plan -------------------------------------------------
+
+
+def test_classify_odd_row_from_captured_board_fixture():
+    if not ODD_ROW_BOARD_JSON.is_file():
+        pytest.skip("odd-row board.json fixture is not present")
+    board = json.loads(ODD_ROW_BOARD_JSON.read_text(encoding="utf8"))
+    classification = classify_board(board)
+    assert classification["family"] == FAMILY_ODD_ROW
+    assert classification["supported"] is True
+    assert classification["prompt"] == ODD_ROW_PROMPT
+    assert (classification["page"], classification["pages"]) == (1, 2)
+    assert "row" in classification["reason"]
+
+
+def test_classify_odd_row_minimal_board_before_animal_fallback():
+    board = {
+        "prompt": ODD_ROW_PROMPT,
+        "tasks": [],
+        "reference": "",
+        "canvas": {
+            "rect": {"x": 10, "y": 10, "w": 500, "h": 470},
+            "iw": 1000,
+            "ih": 940,
+        },
+        "buttons": [{"text": "Skip", "aria": "Skip Challenge, page 1 of 2"}],
+        "crumbs": 2,
+    }
+    classification = classify_board(board)
+    assert classification["family"] == FAMILY_ODD_ROW
+    assert classification["supported"] is True
+    assert (classification["page"], classification["pages"]) == (1, 2)
+
+
+def test_odd_row_classification_stays_fail_closed_off_family():
+    # Same canvas with an animal prompt still falls through to animal_scene.
+    assert classify_board(odd_row_board(prompt="Click the animal with paws"))["family"] == FAMILY_ANIMAL
+    # Small canvas with the odd-row prompt is not classified as odd_row.
+    tiny = odd_row_board()
+    tiny["canvas"]["rect"] = {"x": 10, "y": 10, "w": 200, "h": 150}
+    tiny["canvas"]["iw"] = 400
+    tiny["canvas"]["ih"] = 300
+    assert classify_board(tiny)["family"] == FAMILY_UNSUPPORTED
+
+
+def test_build_plan_odd_row_shape_maps_points_and_never_skip():
+    board = odd_row_board()
+    classification = classify_board(board)
+    box = {
+        "rect": {"x": 10.0, "y": 10.0, "w": 500.0, "h": 470.0},
+        "iframe": IFRAME,
+        "iw": 1000.0,
+        "ih": 940.0,
+    }
+    plan = build_plan(
+        board,
+        classification,
+        {"points": ODD_ROW_POINTS, "rows": [{"row": i} for i in range(4)], "detail": {}},
+        canvas_box=box,
+        submit=False,
+    )
+    assert plan["family"] == FAMILY_ODD_ROW
+    assert plan["supported"] is True
+    assert plan["solver"] == "odd_row"
+    assert plan["pages"] == 2
+    assert plan["submit"] is False
+    assert plan["targets"] == ODD_ROW_POINTS
+    assert len(plan["targets"]) == 1
+    assert len(plan["actions"]) == 1
+    assert all(action["kind"] == "canvas" for action in plan["actions"])
+    assert [action["point"] for action in plan["actions"]] == ODD_ROW_POINTS
+    # page = iframe(100,50) + canvas rect(10,10) + backing point scaled by 0.5
+    assert plan["actions"][0]["page"] == [235.0, 120.0]
+
+    expected = [label.lower() for label in plan["button"]["expected"]]
+    assert plan["button"]["selector"] == PRIMARY_SELECTOR
+    assert expected == ["verify", "next", "submit"]
+    assert "skip" not in expected
+    assert not any(action.get("kind") == "tile" for action in plan["actions"])
+    notes = " ".join(plan["notes"]).lower()
+    assert "2 pages" in notes
+    assert "skip" in notes  # the plan states Skip is never clicked
+
+    # No box yet (no rect) still yields the canvas target without page coords.
+    bare = build_plan(board, classification, {"points": ODD_ROW_POINTS}, submit=False)
+    assert len(bare["actions"]) == 1
+    assert all("page" not in action for action in bare["actions"])
+
+
+def test_board_advanced_detects_indicator_bitmap_and_ignores_button_morph():
+    page1 = odd_row_board(page_of=1, pages=2)
+    page2 = odd_row_board(page_of=2, pages=2)
+    assert board_advanced(page1, page2) is True
+    assert board_advanced(page1, json.loads(json.dumps(page1))) is False
+
+    # A Verify button appearing on the same page is not a page advance.
+    with_button = dict(page1, buttons=[{"text": "Verify", "aria": "Verify"}])
+    assert board_advanced(page1, with_button) is False
+
+    # Changed bitmap without a page indicator still counts as a new page.
+    new_bitmap = odd_row_board(
+        png="data:image/png;base64,b3RoZXI=", page_of=1, pages=2
+    )
+    assert board_advanced(page1, new_bitmap) is True
+
+    # A board with no canvas never counts as advanced.
+    assert board_advanced(page1, dict(page2, canvas=None)) is False
+
+
+# --- analyzer bridge -------------------------------------------------------
+
+
+def _inject_odd_row_module(monkeypatch, analyze_fn) -> None:
+    module = types.ModuleType("steamgen.solvers.odd_row")
+    module.analyze_odd_row = analyze_fn
+    monkeypatch.setitem(sys.modules, "steamgen.solvers.odd_row", module)
+
+
+def test_default_analyzers_registers_odd_row_board():
+    assert DEFAULT_ANALYZERS[FAMILY_ODD_ROW] is analyze_odd_row_board
+
+
+def test_analyze_odd_row_board_normalises_points_and_passes_debug_path(
+    tmp_path, monkeypatch
+):
+    calls: list[dict] = []
+    rows = [{"row": index, "odd_index": index % 4} for index in range(4)]
+    raw = {
+        "points": [
+            [250.5, 120.25],
+            ["750", "350"],
+            [None, 1],
+            [4],
+            [250, 600, 99],
+            ("750", 820),
+        ],
+        "rows": rows,
+        "detail": {"grid": [4, 4]},
+    }
+
+    def fake_analyze(image_bgr, prompt, debug_path=None):
+        calls.append({"image": image_bgr, "prompt": prompt, "debug_path": debug_path})
+        return raw
+
+    _inject_odd_row_module(monkeypatch, fake_analyze)
+    sentinel = object()
+    monkeypatch.setattr(riot_solvers, "decode_data_uri", lambda data_url: sentinel)
+    board = odd_row_board()
+    board["canvas"]["png"] = "data:image/png;base64,AAAA"
+
+    result = analyze_odd_row_board(board, tmp_path)
+
+    assert result["family"] == FAMILY_ODD_ROW
+    assert result["points"] == [
+        [250.5, 120.25],
+        [750.0, 350.0],
+        [250.0, 600.0],
+        [750.0, 820.0],
+    ]
+    assert result["rows"] == rows
+    assert result["detail"] == raw
+    assert calls == [
+        {
+            "image": sentinel,
+            "prompt": ODD_ROW_PROMPT,
+            "debug_path": str(tmp_path / "odd_row_debug.png"),
+        }
+    ]
+
+    # Without an output directory no debug_path keyword is sent.
+    again = analyze_odd_row_board(board)
+    assert again["points"] == result["points"]
+    assert calls[-1]["debug_path"] is None
+
+
+def test_analyze_odd_row_board_failure_modes_are_solver_unavailable(monkeypatch):
+    board = odd_row_board()
+    monkeypatch.setattr(riot_solvers, "decode_data_uri", lambda data_url: object())
+
+    # Missing solver module.
+    monkeypatch.setitem(sys.modules, "steamgen.solvers.odd_row", None)
+    with pytest.raises(SolverUnavailable, match="odd_row solver unavailable"):
+        analyze_odd_row_board(board)
+
+    # Solver crash is wrapped as SolverUnavailable.
+    def crashing(image_bgr, prompt, debug_path=None):
+        raise RuntimeError("boom")
+
+    _inject_odd_row_module(monkeypatch, crashing)
+    with pytest.raises(SolverUnavailable, match="odd_row analyze failed"):
+        analyze_odd_row_board(board)
+
+    # The solver's own SolverUnavailable (e.g. unknown prompt) passes through.
+    def refusing(image_bgr, prompt, debug_path=None):
+        raise SolverUnavailable("odd_row: prompt not recognised")
+
+    _inject_odd_row_module(monkeypatch, refusing)
+    with pytest.raises(SolverUnavailable, match="prompt not recognised"):
+        analyze_odd_row_board(board)
+
+    # Non-dict result is rejected cleanly.
+    _inject_odd_row_module(monkeypatch, lambda image, prompt, debug_path=None: None)
+    with pytest.raises(SolverUnavailable, match="returned no result"):
+        analyze_odd_row_board(board)
+
+    # Missing canvas snapshot.
+    _inject_odd_row_module(
+        monkeypatch,
+        lambda image, prompt, debug_path=None: {"points": [[1, 2]], "rows": []},
+    )
+    monkeypatch.setattr(riot_solvers, "decode_data_uri", lambda data_url: None)
+    with pytest.raises(SolverUnavailable, match="canvas snapshot missing"):
+        analyze_odd_row_board(board)
+
+
+# --- capture-only / submit runner -----------------------------------------
+
+
+def test_odd_row_capture_only_plans_without_clicks_or_advance(tmp_path):
+    page = FakePage()
+    frame = FakeFrame(page, odd_row_board(), button_provider=skip_only)
+    result = run_challenge(
+        page,
+        frame,
+        tmp_path,
+        submit=False,
+        analyzers={FAMILY_ODD_ROW: odd_row_analyzer},
+    )
+
+    assert result["exit_code"] == EXIT_OK
+    assert result["family"] == FAMILY_ODD_ROW
+    assert result["solver"] == "odd_row"
+    assert result["clicks"] == []
+    assert result["pages"] == []
+    assert result["targets"] == ODD_ROW_POINTS
+    assert not page.mouse_downs()
+    assert frame.button_scans == 0
+
+    plan = json.loads((tmp_path / "plan.json").read_text(encoding="utf8"))
+    assert plan["family"] == FAMILY_ODD_ROW
+    assert plan["solver"] == "odd_row"
+    assert plan["pages"] == 2
+    assert plan["submit"] is False
+    assert len(plan["targets"]) == 1
+    assert len(plan["actions"]) == 1
+    assert all(action["kind"] == "canvas" for action in plan["actions"])
+    assert all("page" in action for action in plan["actions"])
+    assert "skip" not in json.dumps(plan["button"]).lower()
+    assert any("2 pages" in note for note in plan["notes"])
+    assert (tmp_path / "analysis.json").is_file()
+    assert (tmp_path / "page.png").is_file()
+    assert (tmp_path / "frame.png").is_file()
+    assert (tmp_path / "canvas.png").read_bytes() == b"page1"
+    assert "data:image" not in (tmp_path / "board.json").read_text(encoding="utf8")
+
+
+def test_odd_row_submit_solves_two_pages_auto_advance_then_verify(tmp_path):
+    page = FakePage(token_after=3)  # 1 odd click + 1 odd click + one Verify
+    boards = [
+        odd_row_board(png="data:image/png;base64,cGFnZTE=", page_of=1, pages=2),
+        odd_row_board(png="data:image/png;base64,cGFnZTI=", page_of=2, pages=2),
+    ]
+    frame = OddRowFrame(page, boards, verify_pages={1})
+    analysed: list[str] = []
+
+    def analyzer(board, out_dir):
+        analysed.append(board["canvas"]["png"])
+        points = ODD_ROW_POINTS if len(analysed) == 1 else ODD_ROW_POINTS_PAGE2
+        return {
+            "family": FAMILY_ODD_ROW,
+            "points": points,
+            "rows": [],
+            "detail": {"points": points},
+        }
+
+    result = run_challenge(
+        page,
+        frame,
+        tmp_path,
+        submit=True,
+        analyzers={FAMILY_ODD_ROW: analyzer},
+        max_pages=2,
+    )
+
+    assert result["exit_code"] == EXIT_OK
+    assert result["passed"] is True
+    assert result["token"] is True
+    assert result["error"] is None
+    assert len(analysed) == 2
+    assert analysed[0] != analysed[1]
+    assert len(result["clicks"]) == 2
+    assert all(click["kind"] == "canvas" for click in result["clicks"])
+    assert len(result["pages"]) == 2
+
+    page1, page2 = result["pages"]
+    assert page1["page"] == 1
+    assert page1["button"] is None  # page 1 had no Verify/Next button
+    assert page1["button_click"] is None
+    assert page1["advanced"] is True
+    assert len(page1["clicks"]) == 1
+    assert page1["points"] == ODD_ROW_POINTS
+    assert page2["page"] == 2
+    assert page2["button"] == "Verify"
+    assert page2["button_click"] is not None
+    assert page2["advanced"] is False
+    assert [click["point"] for click in page2["clicks"]] == ODD_ROW_POINTS_PAGE2
+
+    # Exactly 3 mouse presses: 1 + 1 canvas clicks and one Verify.  Skip was
+    # never clicked, and page 2's fresh canvas was saved.
+    positions = click_positions(page)
+    assert len(positions) == 3
+    assert len(page.mouse_downs()) == 3
+    assert not any(in_skip_box(point) for point in positions)
+    verify_click = page2["button_click"]
+    assert 300.0 <= verify_click["x"] <= 390.0
+    assert 521.0 <= verify_click["y"] <= 560.0
+    assert (tmp_path / "canvas.png").read_bytes() == b"page2"
+    assert (tmp_path / "board_page2.json").is_file()
+    assert (tmp_path / "analysis_page2.json").is_file()
+    assert (tmp_path / "plan_page2.json").is_file()
+    # The page-1 plan is still the top-level plan and is never a Skip plan.
+    plan = json.loads((tmp_path / "plan.json").read_text(encoding="utf8"))
+    assert plan["family"] == FAMILY_ODD_ROW
+    assert plan["solver"] == "odd_row"
+
+
+def test_odd_row_submit_presses_one_primary_next_then_solves_page2(tmp_path):
+    page = FakePage(token_after=4)  # 1 odd click + Next + 1 odd click + Verify
+    boards = [
+        odd_row_board(png="data:image/png;base64,cGFnZTE=", page_of=1, pages=2),
+        odd_row_board(png="data:image/png;base64,cGFnZTI=", page_of=2, pages=2),
+    ]
+    frame = OddRowFrame(
+        page,
+        boards,
+        verify_pages={0, 1},
+        verify_labels={0: "Next", 1: "Verify"},
+    )
+    analysed: list[str] = []
+
+    def analyzer(board, out_dir):
+        analysed.append(board["canvas"]["png"])
+        points = ODD_ROW_POINTS if len(analysed) == 1 else ODD_ROW_POINTS_PAGE2
+        return {"family": FAMILY_ODD_ROW, "points": points, "rows": [], "detail": {}}
+
+    result = run_challenge(
+        page,
+        frame,
+        tmp_path,
+        submit=True,
+        analyzers={FAMILY_ODD_ROW: analyzer},
+        max_pages=2,
+    )
+
+    assert result["exit_code"] == EXIT_OK
+    assert result["passed"] is True
+    assert [entry["button"] for entry in result["pages"]] == ["Next", "Verify"]
+    assert result["pages"][0]["advanced"] is True
+    assert result["pages"][1]["advanced"] is False
+    # 1 + Next + 1 + Verify = 4 presses; nothing else, never Skip.
+    positions = click_positions(page)
+    assert len(positions) == 4
+    assert not any(in_skip_box(point) for point in positions)
+    assert len(result["clicks"]) == 2
+
+
+def test_odd_row_fail_closed_when_board_does_not_advance(tmp_path):
+    page = FakePage()
+    frame = OddRowFrame(
+        page,
+        [odd_row_board(page_of=1, pages=2)],
+        auto_advance=False,
+    )
+    result = run_challenge(
+        page,
+        frame,
+        tmp_path,
+        submit=True,
+        analyzers={FAMILY_ODD_ROW: odd_row_analyzer},
+        max_pages=2,
+    )
+
+    assert result["exit_code"] == EXIT_ERROR
+    assert result["passed"] is False
+    assert result["error"] is not None
+    assert "did not advance" in result["error"]
+    assert "Skip" in result["error"]
+    # Only the single planned canvas click happened: no extra clicks, no button.
+    assert len(result["clicks"]) == 1
+    assert all(click["kind"] == "canvas" for click in result["clicks"])
+    assert len(page.mouse_downs()) == 1
+    assert not any(in_skip_box(point) for point in click_positions(page))
+    assert len(result["pages"]) == 1
+    assert result["pages"][0]["button"] is None
+    assert result["pages"][0]["advanced"] is False
+    assert (tmp_path / "plan.json").is_file()
+
+
+def test_odd_row_fail_closed_when_next_page_is_another_family(tmp_path):
+    page = FakePage()
+    boards = [
+        odd_row_board(png="data:image/png;base64,cGFnZTE=", page_of=1, pages=2),
+        animal_board(png="data:image/png;base64,cGFnZTI=", page_of=2, pages=2),
+    ]
+    frame = OddRowFrame(page, boards)
+    analysed: list[str] = []
+
+    def analyzer(board, out_dir):
+        analysed.append(board["prompt"])
+        return odd_row_analyzer(board, out_dir)
+
+    result = run_challenge(
+        page,
+        frame,
+        tmp_path,
+        submit=True,
+        analyzers={FAMILY_ODD_ROW: analyzer},
+        max_pages=2,
+    )
+
+    assert result["exit_code"] == EXIT_ERROR
+    assert result["error"] is not None
+    assert "animal_scene" in result["error"]
+    # Page 1's single canvas click only; page 2 was classified differently and
+    # never solved or clicked.
+    assert analysed == [ODD_ROW_PROMPT]
+    assert len(result["clicks"]) == 1
+    assert len(page.mouse_downs()) == 1
+    assert len(result["pages"]) == 1
+    assert result["pages"][0]["advanced"] is True
+
+
+def test_odd_row_fail_closed_when_page2_has_no_targets(tmp_path):
+    page = FakePage()
+    boards = [
+        odd_row_board(png="data:image/png;base64,cGFnZTE=", page_of=1, pages=2),
+        odd_row_board(png="data:image/png;base64,cGFnZTI=", page_of=2, pages=2),
+    ]
+    frame = OddRowFrame(page, boards)
+    calls: list[str] = []
+
+    def analyzer(board, out_dir):
+        calls.append(board["canvas"]["png"])
+        if len(calls) == 1:
+            return odd_row_analyzer(board, out_dir)
+        return {"family": FAMILY_ODD_ROW, "points": [], "rows": [], "detail": {}}
+
+    result = run_challenge(
+        page,
+        frame,
+        tmp_path,
+        submit=True,
+        analyzers={FAMILY_ODD_ROW: analyzer},
+        max_pages=2,
+    )
+
+    assert result["exit_code"] == EXIT_NO_TARGETS
+    assert result["error"] is not None
+    assert "no targets" in result["error"]
+    # Page 1 still ran; page 2 returned nothing so no page-2 clicks happened.
+    assert len(calls) == 2
+    assert len(result["clicks"]) == 1
+    assert len(page.mouse_downs()) == 1
