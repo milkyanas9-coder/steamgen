@@ -63,8 +63,8 @@ CI (`.github/workflows/ci.yml`) runs the test suite on pushes and pull
 requests.  Heavy CPU work — odd-row stress harnesses, captured-board
 regressions and probe training — is dispatched manually to GitHub-hosted
 runners via `.github/workflows/heavy.yml`, keeping the local PC free.  See
-`docs/CI.md` for triggers, inputs and artifacts (`private` repo
-`milkyanas9-coder/steamgen`):
+`docs/CI.md` for triggers, inputs and artifacts (`public` repo
+`milkyanas9-coder/steamgen`; no secrets or private data are committed):
 
 ```powershell
 gh workflow run heavy.yml -f task=oddrow-stress -f cases=12 -f hard=4

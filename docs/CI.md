@@ -2,8 +2,20 @@
 
 The local PC is reserved for light editing.  CPU-heavy work (solver
 regressions on captured boards, synthetic stress harnesses, probe training)
-runs on GitHub-hosted `ubuntu-latest` runners in the private repository
+runs on GitHub-hosted `ubuntu-latest` runners in the repository
 `milkyanas9-coder/steamgen`.
+
+> **Visibility note.** The repository is public.  GitHub-hosted Actions on
+> this account's private repositories are blocked by a billing/payment
+> warning (`The job was not started because recent account payments have
+> failed or your spending limit needs to be increased`), while public
+> repositories run normally.  Before the first push the tracked tree was
+> scanned for credentials/keys, and `.gitignore` excludes `.venv/`,
+> `data/`, `weights/`, `artifacts/runs/`, `.env*`,
+> `email_generation/.dev.vars`, `node_modules` and model checkpoints.  Do not
+> commit private captures, account data or secrets; if the repo ever needs to
+> go private again, move the heavy workflows to a public repository or fix the
+> account billing first.
 
 ## What runs where
 
@@ -71,8 +83,10 @@ Run logs and artifacts are on the run page, or `gh run view <run-id> --log`.
 
 - GitHub-hosted `ubuntu-latest` is CPU-only (no GPU).  `heavy.yml` installs
   the CPU PyTorch wheel so jobs do not download CUDA libraries.
-- Private-repo Free plan includes 2,000 Actions minutes/month (Linux 1x).
-  Typical test runs are a few minutes; training is tens of minutes.
+- Public repositories use GitHub-hosted standard runners without a minutes
+  quota.  Typical test runs are a few minutes; training is tens of minutes.
+  (Private repositories on this account currently fail to start because of
+  the billing warning; see the visibility note above.)
 - `GITHUB_TOKEN` in both workflows is scoped to `contents: read`; training
   jobs use it only to read the `data-v1` release asset.
 - Never commit `.venv/`, `data/`, `weights/`, `artifacts/runs/`, `.env*`,

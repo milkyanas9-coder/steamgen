@@ -7,8 +7,9 @@ the package is not yet tagged.
 
 ### Added
 
-- GitHub Actions setup for heavy CPU work (private repo
-  `milkyanas9-coder/steamgen`): `.github/workflows/ci.yml` runs `pytest -q`
+- GitHub Actions setup for heavy CPU work (public repo
+  `milkyanas9-coder/steamgen`; private-repo Actions on this account are
+  blocked by a billing warning): `.github/workflows/ci.yml` runs `pytest -q`
   on pushes/PRs with CPU PyTorch and the captured odd-row boards enabled;
   `.github/workflows/heavy.yml` (`workflow_dispatch`) runs offloaded jobs on
   `ubuntu-latest` — `oddrow-stress` (synthetic board generator + stress
