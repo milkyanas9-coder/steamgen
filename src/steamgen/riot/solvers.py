@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from steamgen.riot.board import (
     FAMILY_ANIMAL,
+    FAMILY_ELECTRICITY,
     FAMILY_ODD_ROW,
     FAMILY_SHAPE_DRAG,
     FAMILY_SIZE_GRID,
@@ -76,6 +77,16 @@ def _import_odd_row():
     except Exception as exc:  # noqa: BLE001 - any import failure disables the family
         raise SolverUnavailable(f"odd_row solver unavailable: {exc!r}") from exc
     return analyze_odd_row
+
+
+def _import_electricity():
+    try:
+        from steamgen.solvers.icons import (  # noqa: PLC0415
+            analyze_icons,
+        )
+    except Exception as exc:  # noqa: BLE001 - any import failure disables the family
+        raise SolverUnavailable(f"electricity solver unavailable: {exc!r}") from exc
+    return analyze_icons
 
 
 # ---------------------------------------------------------------------------
@@ -328,8 +339,51 @@ def analyze_odd_row_board(board: dict, out_dir: str | Path | None = None) -> dic
     }
 
 
+def analyze_electricity_board(
+    board: dict, out_dir: str | Path | None = None
+) -> dict:
+    """Snapshot the challenge canvas, run the sticker-icon electricity solver.
+
+    Returns ``{family, points, detail}`` with canvas-backing (1000x940) points;
+    the icon solver always yields at least one point via its fallback.
+    """
+    board = board or {}
+    prompt = str(board.get("prompt") or "")
+    canvas = board.get("canvas") or {}
+    analyze_icons = _import_electricity()
+    image = decode_data_uri(canvas.get("png"))
+    if image is None:
+        raise SolverUnavailable("electricity board: canvas snapshot missing")
+
+    debug_path = str(Path(out_dir) / "icons_debug.png") if out_dir else None
+    try:
+        if debug_path and _accepts(analyze_icons, "debug_path"):
+            detail = analyze_icons(image, prompt, debug_path=debug_path)
+        else:
+            detail = analyze_icons(image, prompt)
+    except Exception as exc:  # noqa: BLE001 - solver crash disables the family
+        raise SolverUnavailable(f"electricity analyze failed: {exc!r}") from exc
+
+    if not isinstance(detail, dict):
+        raise SolverUnavailable("electricity analyze returned no result")
+
+    points: list[list[float]] = []
+    for point in detail.get("points") or ():
+        try:
+            points.append([float(point[0]), float(point[1])])
+        except (TypeError, IndexError, KeyError, ValueError):
+            continue
+
+    return {
+        "family": FAMILY_ELECTRICITY,
+        "points": points,
+        "detail": dict(detail),
+    }
+
+
 DEFAULT_ANALYZERS: dict[str, Callable[..., dict]] = {
     FAMILY_SIZE_GRID: analyze_grid_board,
+    FAMILY_ELECTRICITY: analyze_electricity_board,
     FAMILY_ANIMAL: analyze_animal_board,
     FAMILY_SHAPE_DRAG: analyze_shape_drag_board,
     FAMILY_ODD_ROW: analyze_odd_row_board,

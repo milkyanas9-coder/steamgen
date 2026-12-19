@@ -103,6 +103,11 @@ ELECTRICITY_PROTOTYPES: tuple[tuple[str, str, str], ...] = (
     # in them; the kind is blacklisted from electricity selection.
     ("hanger", "hanger_live.png", "point/live_520"),
     ("hanger", "hanger_client.png", "point/client_challenge"),
+    # A live Riot electricity canvas (2026-12-19) served a green game controller
+    # among eraser / hanger / manual toothbrush / scissors decoys.  None of the
+    # earlier appliance prototypes matched it; this appearance prototype makes
+    # the controller a decisive, tracked target.
+    ("controller", "controller_r6p0.png", "riot/20261219_r6"),
 )
 
 # Task ROI in the 1000x940 canvas backing store.
@@ -138,10 +143,20 @@ ELECTRICITY_SHARPNESS_WEIGHT = 0.004
 ELECTRICITY_SHARPNESS_CAP = 30.0
 ELECTRICITY_MULTI_DELTA = 0.10
 ELECTRICITY_MULTI_MIN = 0.85
+# A prototype match at or above this cosine similarity is decisive and wins
+# outright.  Below it, the CLIP positive-vs-decoy label margin decides, so
+# unseen electricity stickers (e.g. a game controller) are still recognised
+# instead of letting a weak "iron" lookalike on an eraser win by default.
+ELECTRICITY_DECISIVE_PROTO = 0.86
+ELECTRICITY_SEMANTIC_MIN_MARGIN = 0.05
+ELECTRICITY_SEMANTIC_MULTI_MARGIN = 0.06
+ELECTRICITY_SEMANTIC_MIN_SHARPNESS = 20.0
+ELECTRICITY_SEMANTIC_MIN_AREA = 5000
+ELECTRICITY_SEMANTIC_TIGHTEN_DELTA = 0.04
 # Prototype kinds that may be selected as electricity targets.  Hanger
 # prototypes are decoys captured from the point boards and are used only to
 # veto them, never to answer a challenge.
-ELECTRICITY_TARGET_KINDS = {"robot", "battery", "vacuum", "iron"}
+ELECTRICITY_TARGET_KINDS = {"robot", "battery", "vacuum", "iron", "controller"}
 UNSEEN_SHARPNESS_WEIGHT = 0.5
 UNSEEN_SHARPNESS_CAP = 100.0
 
@@ -203,6 +218,21 @@ ELECTRICITY_LABELS = (
     "phone",
     "television",
     "game controller",
+    "lamp",
+    "table lamp",
+    "desk lamp",
+    "flashlight",
+    "radio",
+    "camera",
+    "remote control",
+    "headphones",
+    "speaker",
+    "computer mouse",
+    "keyboard",
+    "electric fan",
+    "electric razor",
+    "electric drill",
+    "electronic device",
 )
 
 DECOY_LABELS = (
@@ -227,6 +257,26 @@ DECOY_LABELS = (
     "octopus plush",
     "water drop",
     "cat",
+    "eraser",
+    "pencil eraser",
+    "scissors",
+    "manual toothbrush",
+    "toothbrush",
+    "book",
+    "notebook",
+    "pencil",
+    "ruler",
+    "stapler",
+    "cup",
+    "teapot",
+    "plant",
+    "cactus",
+    "flower",
+    "umbrella",
+    "key",
+    "hammer",
+    "screwdriver",
+    "paintbrush",
 )
 
 # "Item or pet you'd usually see at home" prompts.  The public 103-class set
@@ -1431,27 +1481,120 @@ def _prefer_container_proto(
     return max(containers, key=lambda p: (p.get("proto_sim", 0.0), p["area"]))
 
 
+def _electricity_semantic_margin(prop: dict[str, Any]) -> float:
+    """CLIP positive-minus-decoy label margin for an electricity candidate."""
+    return float(prop.get("positive_sim", 0.0)) - float(prop.get("decoy_sim", 0.0))
+
+
+def _electricity_semantic_pool(scored: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Opaque, sticker-sized proposals that are not known clothes hangers."""
+    pool: list[dict[str, Any]] = []
+    for prop in scored:
+        if float(prop.get("sharpness", 0.0)) < ELECTRICITY_SEMANTIC_MIN_SHARPNESS:
+            continue
+        if int(prop.get("area", 0)) < ELECTRICITY_SEMANTIC_MIN_AREA:
+            continue
+        if (
+            prop.get("proto_kind") == "hanger"
+            and float(prop.get("proto_sim", 0.0)) >= 0.80
+        ):
+            continue
+        pool.append(prop)
+    return pool
+
+
+def _select_electricity_semantic(
+    scored: list[dict[str, Any]], count: int
+) -> list[dict[str, Any]]:
+    """Pick unseen electricity stickers by CLIP positive-vs-decoy margin.
+
+    Used only when no trusted prototype match is decisive.  Real electric
+    stickers (e.g. a game controller) score clearly above the decoy labels
+    while household objects (eraser, scissors, manual toothbrush, hanger) have
+    a negative margin; faint background doodles are rejected by sharpness.
+    """
+    pool = _electricity_semantic_pool(scored)
+    if not pool:
+        return []
+    pool.sort(
+        key=lambda p: (
+            -_electricity_semantic_margin(p),
+            -float(p.get("sharpness", 0.0)),
+            -int(p.get("area", 0)),
+        )
+    )
+    best = pool[0]
+    best_margin = _electricity_semantic_margin(best)
+    floor = (
+        ELECTRICITY_SEMANTIC_MULTI_MARGIN
+        if count > 1
+        else ELECTRICITY_SEMANTIC_MIN_MARGIN
+    )
+    if best_margin < floor:
+        return []
+    if count == 1:
+        # A union-like proposal covering two stickers can have a decent
+        # margin from its electric half.  Prefer a tighter proposal inside it
+        # when that proposal has a comparable (or better) margin, so the click
+        # lands on the sticker itself rather than the gap between stickers.
+        tighter = [
+            p
+            for p in pool
+            if p is not best
+            and int(p.get("area", 0)) < int(best.get("area", 0))
+            and _containment(p["bbox"], best["bbox"]) >= CONTAINER_IOU
+            and _electricity_semantic_margin(p)
+            >= best_margin - ELECTRICITY_SEMANTIC_TIGHTEN_DELTA
+        ]
+        if tighter:
+            best = max(
+                tighter,
+                key=lambda p: (
+                    _electricity_semantic_margin(p),
+                    float(p.get("sharpness", 0.0)),
+                ),
+            )
+        return [best]
+
+    chosen: list[dict[str, Any]] = []
+    for prop in pool:
+        if len(chosen) >= count:
+            break
+        if _electricity_semantic_margin(prop) < floor:
+            break
+        if any(_too_close(prop, other) for other in chosen):
+            continue
+        chosen.append(prop)
+    return chosen
+
+
 def _select_electricity(
     scored: list[dict[str, Any]], count: int = 1
 ) -> list[dict[str, Any]]:
-    """Pick electricity targets from prototype similarities.
+    """Pick electricity targets from prototypes, then CLIP label margin.
 
-    The runner-up sharpness term only participates inside a narrow similarity
-    window.  It separates an opaque sticker from a faded background doodle of
-    the same shape (e.g. the vacuum vs. the faint robot doodle on probe page 0)
-    without letting a high-contrast decoy override a decisive prototype match.
+    A trusted prototype match at ``proto_sim >= ELECTRICITY_DECISIVE_PROTO``
+    is authoritative (iron/robot/battery/vacuum/controller).  When no such
+    match exists, the CLIP positive-vs-decoy margin selects unseen electric
+    stickers; only if that also has no confident answer does the legacy
+    prototype ranking run.  The runner-up sharpness term separates an opaque
+    sticker from a faded background doodle of the same shape.
 
-    When the prompt says "every/all", return all distinct near-exact matches
-    (e.g. three identical irons) up to ``count``.
+    When the prompt says "every/all", return all distinct qualifying matches
+    up to ``count``.
     """
     with_proto = [
         p for p in scored
         if "proto_sim" in p and p.get("proto_kind") in ELECTRICITY_TARGET_KINDS
     ]
+    best_sim = max((float(p["proto_sim"]) for p in with_proto), default=-1.0)
+    if best_sim < ELECTRICITY_DECISIVE_PROTO:
+        semantic = _select_electricity_semantic(scored, count)
+        if semantic:
+            return semantic[:count]
     if not with_proto:
         return _select(scored, count)[:count]
 
-    best_sim = max(p["proto_sim"] for p in with_proto)
     if count > 1:
         floor = best_sim - ELECTRICITY_MULTI_DELTA
         floor = max(floor, ELECTRICITY_MULTI_MIN if best_sim >= ELECTRICITY_MULTI_MIN else 0.55)

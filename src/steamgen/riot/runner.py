@@ -59,6 +59,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from steamgen.riot.board import (
     FAMILY_ANIMAL,
+    FAMILY_ELECTRICITY,
     FAMILY_ODD_ROW,
     FAMILY_SHAPE_DRAG,
     FAMILY_SIZE_GRID,
@@ -100,6 +101,9 @@ BLOCKED_LABELS = ("skip", "cancel", "back", "close", "refresh", "report")
 # new page or a primary button before failing closed.
 ODD_ROW_TRANSITION_TIMEOUT_MS = 6000
 ODD_ROW_TRANSITION_POLL_MS = 250
+# Animal/electricity area-select boards load page 2 after clicking Next.
+CANVAS_TRANSITION_TIMEOUT_MS = 8000
+CANVAS_TRANSITION_POLL_MS = 250
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -729,6 +733,33 @@ def wait_odd_row_outcome(
     return "", None
 
 
+def wait_board_change(
+    page,
+    frame,
+    previous_board: dict,
+    *,
+    timeout_ms: int = CANVAS_TRANSITION_TIMEOUT_MS,
+    poll_ms: int = CANVAS_TRANSITION_POLL_MS,
+) -> dict | None:
+    """Wait for a new canvas page after a Next click; ``None`` on timeout.
+
+    Never clicks anything.  A page counts as advanced using the same
+    ``board_advanced`` fingerprint (indicator, prompt or canvas bitmap) as
+    odd-row boards, so a re-render of the same page cannot be solved twice.
+    """
+    attempts = max(1, int(timeout_ms // max(poll_ms, 1)) + 1)
+    for attempt in range(attempts):
+        try:
+            current = read_board(frame)
+        except Exception:  # noqa: BLE001 - frame may be navigating between pages
+            current = None
+        if isinstance(current, dict) and board_advanced(previous_board, current):
+            return current
+        if attempt + 1 < attempts:
+            page.wait_for_timeout(poll_ms)
+    return None
+
+
 def safe_url(url: str) -> str:
     """Scheme/host/path only - query strings can carry session material."""
     try:
@@ -738,6 +769,76 @@ def safe_url(url: str) -> str:
     if not parsed.scheme:
         return ""
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+
+
+_SAFE_ERROR_CODES = {
+    "response",
+    "auth",
+    "invalid",
+    "invalid_captcha",
+    "invalid_credentials",
+    "invalid_username",
+    "invalid_password",
+    "captcha_invalid",
+    "credentials_invalid",
+    "captcha",
+    "auth_failure",
+    "authentication_failed",
+    "unauthorized",
+    "forbidden",
+    "required",
+    "missing",
+    "failed",
+    "error",
+    "bad_request",
+    "not_found",
+    "expired",
+    "locked",
+    "account_locked",
+    "account_suspended",
+    "rate_limited",
+    "too_many_requests",
+}
+
+
+def _safe_error_info(data: Any) -> dict | None:
+    """Key/short-code summary of a failed login JSON body (never tokens).
+
+    Riot's auth API returns non-2xx-style failures as HTTP 200 with a JSON
+    error object.  Only field names and short lower-case code-like values are
+    kept so diagnostics never echo credentials or unknown strings.
+    """
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, bool) or value is None:
+            return value
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value in _SAFE_ERROR_CODES:
+            return value
+        return None
+
+    def walk(value: Any, depth: int) -> Any:
+        if not isinstance(value, dict) or depth > 2:
+            return None
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", key):
+                continue
+            if isinstance(item, dict):
+                nested = walk(item, depth + 1)
+                if nested:
+                    out[key] = nested
+            else:
+                cleaned = clean(item)
+                if cleaned is not None:
+                    out[key] = cleaned
+        return out or None
+
+    if not isinstance(data, dict):
+        return None
+    safe = walk(data, 0)
+    return safe or None
 
 
 def make_response_recorder(
@@ -784,29 +885,44 @@ def make_response_recorder(
                         token = success.get("login_token")
                         if isinstance(token, str) and token:
                             login_state["login_token"] = token
+                else:
+                    error_info = _safe_error_info(data)
+                    if error_info:
+                        entry["error"] = error_info
         events.append(entry)
 
     return _record
 
 
-def wait_login_result(page, events: list[dict], *, timeout: float = 20.0) -> dict:
+def wait_login_result(
+    page, events: list[dict], *, timeout: float = 20.0, poll_ms: int = 400
+) -> dict:
+    """Wait for the actual login submission response (PUT/POST).
+
+    A plain ``GET /api/v1/login`` (or any other GET) is only page/config
+    traffic and must not be mistaken for the login submission: returning on
+    it would close the browser before hCaptcha's callback posts the token.
+    """
     deadline = time.time() + timeout
-    while time.time() < deadline:
-        if events:
-            put = [
-                evt
-                for evt in events
-                if str(evt.get("method") or "").upper() in ("PUT", "POST")
-            ]
-            last = put[-1] if put else events[-1]
-            return {
+    while True:
+        submitted = [
+            evt
+            for evt in events
+            if str(evt.get("method") or "").upper() in ("PUT", "POST")
+        ]
+        if submitted:
+            last = submitted[-1]
+            out = {
                 "posted": True,
                 "status": last.get("status"),
                 "method": last.get("method") or "",
                 "has_success": bool(last.get("has_success")),
                 "redirected": False,
-                "url": safe_url(page.url),
+                "url": safe_url(getattr(page, "url", "") or ""),
             }
+            if last.get("error"):
+                out["error"] = last["error"]
+            return out
         try:
             url = page.url or ""
         except Exception:  # noqa: BLE001
@@ -820,12 +936,14 @@ def wait_login_result(page, events: list[dict], *, timeout: float = 20.0) -> dic
                 "redirected": True,
                 "url": safe_url(url),
             }
-        page.wait_for_timeout(400)
+        if time.time() >= deadline:
+            break
+        page.wait_for_timeout(poll_ms)
     return {
-        "posted": bool(events),
-        "status": events[-1].get("status") if events else None,
-        "method": events[-1].get("method", "") if events else "",
-        "has_success": bool(events[-1].get("has_success")) if events else False,
+        "posted": False,
+        "status": None,
+        "method": "",
+        "has_success": False,
         "redirected": False,
         "url": safe_url(getattr(page, "url", "") or ""),
     }
@@ -1137,7 +1255,12 @@ def run_challenge(
     write_json(out_dir / "analysis.json", sanitize(analysis.get("detail", analysis)))
 
     outer = iframe_box(frame) or {}
-    if classification["family"] in (FAMILY_ANIMAL, FAMILY_SHAPE_DRAG, FAMILY_ODD_ROW):
+    if classification["family"] in (
+        FAMILY_ANIMAL,
+        FAMILY_ELECTRICITY,
+        FAMILY_SHAPE_DRAG,
+        FAMILY_ODD_ROW,
+    ):
         canvas_box = canvas_page_box(frame, board) or {"iframe": outer}
     else:
         # Tiles live in iframe space too; the plan records page-space centres.
@@ -1330,14 +1453,31 @@ def run_challenge(
                     [float(p[0]), float(p[1])] for p in next_plan.get("targets") or ()
                 ]
 
-        else:  # animal scene or shape drag, possibly multi-page for animal
+        else:  # animal scene or electricity icons or shape drag (multi-page canvases)
             pages = max(1, min(int(plan.get("pages") or 1), int(max_pages or 1)))
             current = board
+            pending_board: dict | None = None
             for page_index in range(pages):
                 if page_index > 0:
-                    page.wait_for_timeout(900)
-                    current = read_board(frame)
-                    save_canvas_png(current, out_dir)
+                    if pending_board is not None:
+                        current = pending_board
+                        pending_board = None
+                    else:
+                        page.wait_for_timeout(900)
+                        current = read_board(frame)
+                        save_canvas_png(current, out_dir)
+                    next_classification = classify_board(current)
+                    if (
+                        next_classification["family"] != classification["family"]
+                        or not next_classification["supported"]
+                    ):
+                        result["error"] = (
+                            f"page {page_index + 1}: board changed to "
+                            f"{next_classification['family']} "
+                            f"({next_classification['reason']}); stopping without clicks"
+                        )
+                        result["exit_code"] = EXIT_ERROR
+                        break
                 box = canvas_page_box(frame, current)
                 if box is None:
                     result["error"] = "challenge canvas disappeared"
@@ -1407,6 +1547,20 @@ def run_challenge(
                     }
                 )
                 if button["label"].strip().lower().startswith("next"):
+                    if page_index + 1 < pages:
+                        pending_board = wait_board_change(page, frame, current)
+                        if pending_board is None:
+                            result["error"] = (
+                                f"page {page_index + 1}: clicked Next but the board "
+                                "did not advance; stopping without more clicks"
+                            )
+                            result["exit_code"] = EXIT_ERROR
+                            break
+                        save_canvas_png(pending_board, out_dir)
+                        write_json(
+                            out_dir / f"board_page{page_index + 2}.json",
+                            strip_media(pending_board),
+                        )
                     continue
                 break
     except Exception as exc:  # noqa: BLE001 - never leave a half plan silent
@@ -1555,7 +1709,24 @@ def run_session(args: argparse.Namespace) -> tuple[int, dict]:
                     }
                 )
                 if args.submit:
-                    login = wait_login_result(page, events, timeout=args.timeout)
+                    login = wait_login_result(
+                        page,
+                        events,
+                        timeout=max(20.0, float(args.timeout)),
+                    )
+                    save_page_screenshot(page, out_root / "after_login.png")
+                    safe_events = []
+                    for evt in events:
+                        safe_evt = {
+                            "method": evt.get("method") or "",
+                            "status": evt.get("status"),
+                            "has_success": bool(evt.get("has_success")),
+                        }
+                        if evt.get("error"):
+                            safe_evt["error"] = evt["error"]
+                        safe_events.append(safe_evt)
+                    login["events"] = safe_events
+                    write_json(out_root / "login_events.json", safe_events)
                     summary["login"] = login
                     if login.get("has_success"):
                         try:
@@ -1649,6 +1820,7 @@ __all__ = [
     "safe_url",
     "sign_in",
     "token_present",
+    "wait_board_change",
     "wait_challenge",
     "wait_for_pass",
     "wait_login_result",

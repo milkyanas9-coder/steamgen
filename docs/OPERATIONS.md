@@ -227,18 +227,23 @@ The runner launches the installed system Chrome headless via Playwright
 (`ignore_default_args=["--enable-automation"]`), fills the login form, clicks
 `btn-signin-submit` once and waits for the `frame=challenge` iframe.
 
-- **Capture-only (default):** classifies the board (`size_grid` or
-  `animal_scene`), runs the matching solver and writes the plan.  It clicks
-  no tiles, no canvas points and no Verify/Next/Skip.  An unsolved or
-  unsupported board exits without touching the page, and an unsolved
-  challenge does not reach `/api/v1/login`, so no login attempts are spent.
+- **Capture-only (default):** classifies the board (`size_grid`,
+  `electricity`, `animal_scene`, `shape_drag` or `odd_row`), runs the
+  matching solver and writes the plan.  It clicks no tiles, no canvas points
+  and no Verify/Next/Skip.  An unsolved or unsupported board exits without
+  touching the page, and an unsolved challenge does not reach
+  `/api/v1/login`, so no login attempts are spent.
 - **`--submit`:** allowed only after explicit approval and at most one
   challenge attempt per run.  Grid: clicks selected `.task` tiles, waits for
-  Skip→Verify/Next, clicks the primary button once.  Animal: clicks mapped
-  canvas points, clicks Next for each `page X of Y`, solves the fresh canvas,
-  then Verify on the last page.  Never clicks Skip.  After Verify it polls
-  for a real `h-captcha-response` token (length ≥ 100) and reports only the
-  `/api/v1/login` status/redirect (no token/cookie values).
+  Skip→Verify/Next, clicks the primary button once.  Animal / electricity:
+  clicks mapped canvas points, clicks Next for each `page X of Y`, solves the
+  fresh canvas, then Verify on the last page.  Never clicks Skip.  After
+  Verify it polls for a real `h-captcha-response` token (length ≥ 100), then
+  waits up to `max(20 s, --timeout)` for the actual login submission
+  (`PUT`/`POST /api/v1/login`; a plain `GET /api/v1/login` is page traffic and
+  is ignored) and reports only safe status/error metadata (no token/cookie
+  values).  `after_login.png` and `login_events.json` are saved for
+  diagnosis.
 
 Artifacts per run in `artifacts/runs/riot_solve/<stamp>/`: `page.png`,
 `frame.png`, `board.json`, `analysis.json` (when solved), `plan.json`,
@@ -252,9 +257,13 @@ Prototype banks (loaded lazily by the solvers): `artifacts/riot_prototypes/`
 (animal stickers, rebuilt by `scripts/research/riot_build_prototypes.py`) and
 `artifacts/riot_grid_prototypes/` (grid objects, rebuilt by
 `scripts/research/riot_build_grid_prototypes.py`).  Family details and replay
-scripts are in `docs/CHALLENGE_TYPES.md` §9.  Live status 2026-12-19: one
-capture-only run detected `size_grid` with 9 tiles + reference and made **0
-clicks**; a real `--submit` run is still pending operator approval.
+scripts are in `docs/CHALLENGE_TYPES.md` §9.  Live status 2026-12-19: live
+`--submit` runs solved the `size_grid` hCaptcha (`token=true`, `passed=true`)
+and issued the real `PUT /api/v1/login`; Riot answered HTTP 200
+`{"type":"auth","error":"auth_failure"}` (“username or password may be
+incorrect”) for the operator-supplied credentials, so no display name was
+returned.  Capture-only live run before that detected `size_grid` with 9
+tiles + reference and made **0 clicks**.
 
 ---
 

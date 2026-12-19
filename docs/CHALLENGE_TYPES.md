@@ -313,10 +313,11 @@ Recon captures live in `20261218_233832`, `233919`, `234004`, `234035`,
 `234149`, `234348`.
 
 **Runner.** `steamgen.riot` + `scripts/live/riot_solve.py` logs in with the
-system Chrome, classifies the board (`size_grid` / `animal_scene`), runs the
-matching solver and is **capture-only by default**; `--submit` (explicit
-operator approval only, one challenge per run) clicks the plan and Verify,
-never Skip.  Runbook and exit codes: `docs/OPERATIONS.md` (“Riot sign-in”).
+system Chrome, classifies the board (`size_grid` / `electricity` /
+`animal_scene` / `shape_drag` / `odd_row`), runs the matching solver and is
+**capture-only by default**; `--submit` (explicit operator approval only, one
+challenge per run) clicks the plan and Verify, never Skip.  Runbook and exit
+codes: `docs/OPERATIONS.md` (“Riot sign-in”).
 
 ### 9a. Canvas animal sticker scene 🟡
 
@@ -511,3 +512,48 @@ immediately on the odd-object click, after a short delay, or only reveals a
 Next button is not yet observed live; the runner handles all three and fails
 closed otherwise.  Live submission is owned separately / pending live
 validation.
+
+### 9d. Canvas electricity sticker scene 🟡
+
+**Prompt.** e.g. “Select the item that uses electricity to work” and other
+`electricity` / `electric` / `electrical` / `battery` phrasings, often
+2 pages.
+
+**Layout.** Same direct `<canvas>` as §9a (500×470 CSS, 1000×940 backing,
+solvers use the ROI `canvas[270:910, 20:980]`): a gradient background with
+~5 opaque kawaii stickers.  Live page 1 (`artifacts/runs/riot_solve/
+20261219_154516/canvas.png`, copied to `tests/fixtures/electricity/
+r6_canvas.png`) showed a pink/white eraser, green game controller, yellow
+clothes hanger, manual toothbrush and blue-handled scissors; the game
+controller is the electricity target.  This is distinct from the Steam
+`.task`/point widget described in §1, even though both use
+`icons.analyze_icons`.
+
+**Classification / plan.** `classify_board` matches
+`\b(?:electricity|electric|electrical|battery)\b` on a large canvas before
+the generic `animal_scene` fallback and returns `family="electricity"`;
+`build_plan` emits `solver="icons"` with canvas-backing points mapped to page
+space.  The bridge `steamgen.riot.solvers.analyze_electricity_board` decodes
+the canvas data URI, calls `steamgen.solvers.icons.analyze_icons(image,
+prompt)` lazily and returns `{family, points, detail}`; registered in
+`DEFAULT_ANALYZERS[FAMILY_ELECTRICITY]`.
+
+**Selection.** `icons._select_electricity` (`category="electricity"`):
+`controller` was added to the target prototype kinds with prototype
+`artifacts/icon_prototypes/controller_r6p0.png` captured from the live
+board.  A trusted prototype match at `proto_sim >= 0.86` is decisive (an
+exact iron/robot/battery/vacuum/controller sticker wins regardless of CLIP
+noise); below that, the CLIP positive-minus-decoy label margin selects unseen
+electric stickers (floor `+0.05`, `+0.06` for every/all prompts; eraser,
+scissors, toothbrush and hanger land near or below zero), tightening a
+union-like mask to a contained sticker when its margin is comparable.
+`tests/test_icons_electricity.py` pins the live capture click `(335, 544)`
+on the controller bbox `(249, 475, 171, 154)` and the eraser rejection.
+
+**Runner.** Multi-page `--submit` flow mirrors `animal_scene`: click the
+planned canvas point(s), wait for primary `Next`/`Verify`, advance via
+`wait_board_change` after `Next` and re-read/re-solve the next canvas (must
+stay `electricity`), then `Verify` on the last page and `wait_for_pass`.
+Live status: classification + page-1 solver validated on the saved capture;
+multi-page live submission not yet observed (the 2026-12-19 live runs drew
+`size_grid`).

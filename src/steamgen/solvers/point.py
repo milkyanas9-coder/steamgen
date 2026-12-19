@@ -52,7 +52,7 @@ MAX_BBOX_AREA = 45000
 MAX_BBOX_SIDE = 230
 # Trusted prototype kinds.  Hangers are captured prototypes too, but only to
 # veto them; they are a recurring non-electric decoy on these boards.
-ELECTRIC_KINDS = {"iron", "robot", "battery", "vacuum"}
+ELECTRIC_KINDS = {"iron", "robot", "battery", "vacuum", "controller"}
 BLACKLIST_KINDS = {"hanger"}
 BLACKLIST_FLOOR = 0.80
 
@@ -79,6 +79,11 @@ CLASSES: dict[str, list[str]] = {
     "robot": ["a photo of a robot", "a cartoon robot", "a toy robot that runs on electricity"],
     # Recurring decoys on the point boards.  The toothbrush sticker is a
     # manual toothbrush; CLIP otherwise calls it "electric" purely from shape.
+    "controller": [
+        "a photo of a video game controller",
+        "a cartoon game controller",
+        "a game controller",
+    ],
     "clothes hanger": [
         "a photo of a clothes hanger",
         "a cartoon clothes hanger",
@@ -91,7 +96,7 @@ CLASSES: dict[str, list[str]] = {
 ELECTRIC = {
     "microwave", "iron", "lamp", "flashlight", "fan", "kettle",
     "vacuum", "radio", "battery", "clock", "camera", "phone", "hair dryer",
-    "robot",
+    "robot", "controller",
 }
 _EVERY_RE = None
 

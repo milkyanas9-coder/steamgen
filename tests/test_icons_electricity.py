@@ -128,6 +128,113 @@ def test_exact_prototype_tie_prefers_documented_order() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _semantic_prop(
+    bbox: tuple[int, int, int, int],
+    *,
+    positive: float,
+    decoy: float,
+    sharp: float,
+    area: int,
+    proto_sim: float = 0.60,
+    proto_kind: str = "hanger",
+    proto_idx: int = 13,
+) -> dict:
+    prop = {
+        "bbox": bbox,
+        "proto_sim": proto_sim,
+        "proto_idx": proto_idx,
+        "proto_kind": proto_kind,
+        "sharpness": sharp,
+        "area": area,
+        "positive_sim": positive,
+        "decoy_sim": decoy,
+        "prompt_sim": 0.18,
+    }
+    prop["score"] = _electricity_rank(prop)
+    return prop
+
+
+def test_unseen_electric_sticker_wins_by_clip_margin_over_weak_lookalike() -> None:
+    eraser = _semantic_prop(
+        (52, 235, 133, 161),
+        positive=0.256,
+        decoy=0.286,
+        sharp=51.0,
+        area=14953,
+        proto_sim=0.80,  # weak "iron" lookalike, below decisive threshold
+        proto_kind="iron",
+        proto_idx=11,
+    )
+    controller = _semantic_prop(
+        (229, 205, 171, 154),
+        positive=0.296,
+        decoy=0.213,
+        sharp=39.8,
+        area=19105,
+    )
+    toothbrush = _semantic_prop(
+        (55, 444, 105, 165),
+        positive=0.272,
+        decoy=0.259,
+        sharp=62.0,
+        area=10453,
+        proto_kind="robot",
+        proto_idx=4,
+    )
+    assert _select_electricity([eraser, controller, toothbrush]) == [controller]
+
+
+def test_semantic_fallback_prefers_tight_sticker_over_union_mask() -> None:
+    union = _semantic_prop(
+        (64, 202, 340, 161),
+        positive=0.304,
+        decoy=0.204,  # inflated margin from the electric half
+        sharp=38.9,
+        area=22620,
+    )
+    controller = _semantic_prop(
+        (229, 205, 171, 154),
+        positive=0.296,
+        decoy=0.213,
+        sharp=39.8,
+        area=19105,
+    )
+    eraser = _semantic_prop(
+        (52, 235, 133, 161),
+        positive=0.256,
+        decoy=0.286,
+        sharp=51.0,
+        area=14953,
+        proto_sim=0.80,
+        proto_kind="iron",
+        proto_idx=11,
+    )
+    # The union has the best raw margin; the tighter controller has a
+    # comparable margin inside it and must be clicked instead.
+    assert _select_electricity([union, controller, eraser]) == [controller]
+
+
+def test_decisive_prototype_still_beats_a_higher_clip_margin_decoy() -> None:
+    robot = _semantic_prop(
+        (180, 250, 150, 160),
+        positive=0.24,
+        decoy=0.27,
+        sharp=30.0,
+        area=14000,
+        proto_sim=0.93,
+        proto_kind="robot",
+        proto_idx=0,
+    )
+    decoy = _semantic_prop(
+        (500, 250, 150, 160),
+        positive=0.34,
+        decoy=0.20,
+        sharp=40.0,
+        area=14000,
+    )
+    assert _select_electricity([decoy, robot]) == [robot]
+
+
 @pytest.mark.parametrize("name", sorted(SCENES))
 @requires_models
 def test_electricity_scene_picks_the_oracle_sticker(name: str) -> None:
@@ -142,6 +249,27 @@ def test_electricity_scene_picks_the_oracle_sticker(name: str) -> None:
     chosen = analysis["chosen"][0]
     assert chosen.get("proto_kind"), f"{name}: prototype metadata missing"
     assert chosen.get("proto_sim", 0.0) > 0.5, f"{name}: weak prototype match {chosen}"
+
+
+@requires_models
+def test_riot_r6_board_picks_the_game_controller() -> None:
+    canvas = cv2.imread(str(ROOT / "tests/fixtures/electricity/r6_canvas.png"))
+    assert canvas is not None
+    analysis = analyze_icons(canvas, "Select the item that uses electricity to work")
+    assert len(analysis["points"]) == 1
+    point = analysis["points"][0]
+    # The game controller sticker sits at canvas bbox (249, 475, 171, 154).
+    assert _inside(point, (249, 475, 249 + 171, 475 + 154)), point
+    chosen = analysis["chosen"][0]
+    assert chosen["proto_kind"] == "controller"
+    assert chosen["proto_sim"] > 0.9
+    # The eraser's weak "iron" lookalike must not win.
+    eraser = next(
+        p
+        for p in analysis["proposals"]
+        if tuple(p["bbox"]) == (72, 505, 133, 161)
+    )
+    assert eraser["chosen"] is False
 
 
 @requires_models

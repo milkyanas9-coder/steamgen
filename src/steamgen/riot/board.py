@@ -5,10 +5,13 @@ without Playwright.  The functions operate on the plain dicts produced by
 ``runner.read_board()`` (the live DOM dump) or on the older ``dom.json`` shape
 saved by ``scripts/live/riot_probe.py``.
 
-Four challenge families are supported:
+Five challenge families are supported:
 
 * ``size_grid``  - prompt ``Click all items bigger/smaller than the reference
   object``, a 3x3 grid of ``.task`` tiles plus a header reference ``.image``.
+* ``electricity`` - prompt ``Select the item that uses electricity to work``
+  and variants, a single 500x470 CSS (1000x940 backing) canvas with kawaii
+  sticker icons, often 2 pages.
 * ``animal_scene`` - prompt ``Click the animal with paws``, a single 500x470 CSS
   (1000x940 backing) ``<canvas>`` area-select scene, often 2 pages.
 * ``shape_drag`` - prompt ``Move the <object> into the empty slot matching its
@@ -29,6 +32,7 @@ import re
 from typing import Any, Iterable
 
 FAMILY_SIZE_GRID = "size_grid"
+FAMILY_ELECTRICITY = "electricity"
 FAMILY_ANIMAL = "animal_scene"
 FAMILY_SHAPE_DRAG = "shape_drag"
 FAMILY_ODD_ROW = "odd_row"
@@ -36,6 +40,7 @@ FAMILY_UNSUPPORTED = "unsupported"
 
 SUPPORTED_FAMILIES = (
     FAMILY_SIZE_GRID,
+    FAMILY_ELECTRICITY,
     FAMILY_ANIMAL,
     FAMILY_SHAPE_DRAG,
     FAMILY_ODD_ROW,
@@ -53,6 +58,11 @@ _SHAPE_DRAG_RE = re.compile(
 # "Click the object that is different from its row" (also "different in its
 # row" / "... from each row"), but nothing wider than one short clause.
 _ODD_ROW_RE = re.compile(r"\bdifferent\b[^.]{0,60}\brow\b", re.IGNORECASE)
+# "Select the item that uses electricity to work" and the other electricity
+# phrasing hCaptcha serves on the kawaii sticker-icon canvas boards.
+_ELECTRICITY_RE = re.compile(
+    r"\b(?:electricity|electric|electrical|battery)\b", re.IGNORECASE
+)
 _URL_RE = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)", re.DOTALL)
 _ARIA_INDEX_RE = re.compile(r"(\d+)")
 
@@ -227,6 +237,13 @@ def classify_board(board: dict) -> dict:
                 "family": FAMILY_ODD_ROW,
                 "supported": True,
                 "reason": "odd-one-out row grid: click the object that differs in each row",
+            }
+        if _ELECTRICITY_RE.search(prompt):
+            return {
+                **base,
+                "family": FAMILY_ELECTRICITY,
+                "supported": True,
+                "reason": "single large canvas electricity sticker-icon scene",
             }
         return {
             **base,
@@ -507,8 +524,8 @@ def build_plan(
             "expected": ["verify", "next", "submit"],
         }
 
-    elif family == FAMILY_ANIMAL:
-        plan["solver"] = "animal_scene"
+    elif family in (FAMILY_ANIMAL, FAMILY_ELECTRICITY):
+        plan["solver"] = "animal_scene" if family == FAMILY_ANIMAL else "icons"
         points = _normalise_points(analysis.get("points"))
         plan["targets"] = points
         actions = []

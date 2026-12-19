@@ -7,6 +7,17 @@ the package is not yet tagged.
 
 ### Added
 
+- Riot hCaptcha `electricity` canvas family (`FAMILY_ELECTRICITY`,
+  `classify_board` prompt regex + large-canvas check, `build_plan` with
+  `solver="icons"`, `analyze_electricity_board` bridge to
+  `icons.analyze_icons`, registered in `DEFAULT_ANALYZERS`, multi-page
+  `--submit` loop mirroring `animal_scene` via `wait_board_change`).
+  `icons._select_electricity` now treats prototype matches at
+  `proto_sim>=0.86` as decisive (new `controller` target prototype captured
+  from the live page-1 board) and otherwise selects unseen electric stickers
+  by CLIP positive-minus-decoy margin, with union-mask tightening; the live
+  capture fixture `tests/fixtures/electricity/r6_canvas.png` pins the game
+  controller click `(335, 544)` against the eraser's spurious iron match.
 - GitHub Actions setup for heavy CPU work (public repo
   `milkyanas9-coder/steamgen`; private-repo Actions on this account are
   blocked by a billing warning): `.github/workflows/ci.yml` runs `pytest -q`
@@ -90,6 +101,15 @@ the package is not yet tagged.
 
 ### Fixed
 
+- Riot runner `wait_login_result` returned as soon as any response event
+  containing `/api/v1/login` existed, so the page-load `GET` made it close
+  the browser before hCaptcha's callback sent the real login `PUT` (the
+  solved run produced `token=true` but `posted=true, method=GET,
+  has_success=false`).  It now waits up to the timeout for a `PUT`/`POST`
+  login response (or a redirect away from the auth page), ignores GETs, and
+  records only whitelisted short error codes (e.g. `{"type":"auth",
+  "error":"auth_failure"}`) in `summary.json` / `login_events.json`;
+  `after_login.png` is captured after the wait.
 - `steamgen.solvers.icons.analyze_icons` analysis cache was returned via a
   shallow `dict(cached)`, so callers mutating the nested proposals/chosen
   lists corrupted the shared entry; that made

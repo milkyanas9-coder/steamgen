@@ -17,6 +17,7 @@ import pytest
 import steamgen.riot.solvers as riot_solvers
 from steamgen.riot.board import (
     FAMILY_ANIMAL,
+    FAMILY_ELECTRICITY,
     FAMILY_ODD_ROW,
     FAMILY_SHAPE_DRAG,
     FAMILY_SIZE_GRID,
@@ -171,6 +172,14 @@ def animal_board(
         "crumbs": pages,
         "error_text": "Please try again. \u26a0",
     }
+
+
+def electricity_board(
+    png: str = "data:image/png;base64,cGFnZTE=", page_of: int = 1, pages: int = 2
+) -> dict:
+    board = animal_board(png=png, page_of=page_of, pages=pages)
+    board["prompt"] = "Select the item that uses electricity to work"
+    return board
 
 
 # ---------------------------------------------------------------------------
@@ -360,6 +369,14 @@ def test_classify_animal_canvas_family_and_pages():
     assert classification["family"] == FAMILY_ANIMAL
     assert classification["supported"] is True
     assert (classification["page"], classification["pages"]) == (1, 2)
+
+
+def test_classify_electricity_canvas_family_and_pages():
+    classification = classify_board(electricity_board())
+    assert classification["family"] == FAMILY_ELECTRICITY
+    assert classification["supported"] is True
+    assert (classification["page"], classification["pages"]) == (1, 2)
+    assert classification["prompt"] == "Select the item that uses electricity to work"
 
 
 def test_classify_unsupported_grid_prompt():
@@ -718,6 +735,83 @@ def test_submit_canvas_two_pages_solves_twice(tmp_path):
     assert result["token"] is True
 
 
+def test_capture_only_electricity_plan_maps_point(tmp_path):
+    page = FakePage()
+    frame = FakeFrame(page, electricity_board(), button_provider=skip_only)
+
+    def analyzer(board, out_dir):
+        return {
+            "family": FAMILY_ELECTRICITY,
+            "points": [[335.0, 544.0]],
+            "detail": {"points": [[335.0, 544.0]]},
+        }
+
+    result = run_challenge(
+        page, frame, tmp_path, submit=False, analyzers={FAMILY_ELECTRICITY: analyzer}
+    )
+
+    assert result["exit_code"] == EXIT_OK
+    assert result["family"] == FAMILY_ELECTRICITY
+    assert not any(event[0] in ("down", "up") for event in page.events)
+    plan = json.loads((tmp_path / "plan.json").read_text(encoding="utf8"))
+    assert plan["solver"] == "icons"
+    assert plan["pages"] == 2
+    assert plan["targets"] == [[335.0, 544.0]]
+    assert plan["actions"][0]["kind"] == "canvas"
+    assert plan["actions"][0]["point"] == [335.0, 544.0]
+    # iframe(100,50) + canvas(10,10) + (335/1000*500, 544/940*470)
+    assert plan["actions"][0]["page"] == [277.5, 332.0]
+    assert plan["button"]["selector"] == PRIMARY_SELECTOR
+    assert any("2 pages" in note for note in plan["notes"])
+    assert (tmp_path / "canvas.png").read_bytes() == b"page1"
+
+
+def test_submit_electricity_two_pages_solves_twice(tmp_path):
+    page = FakePage(token_after=4)
+    boards = [
+        electricity_board(png="data:image/png;base64,cGFnZTE=", page_of=1, pages=2),
+        electricity_board(png="data:image/png;base64,cGFnZTI=", page_of=2, pages=2),
+    ]
+    frame = FakeFrame(
+        page,
+        boards,
+        button_provider=lambda f: [button_item("Skip")]
+        if page.ups == 0
+        else [button_item("Next" if page.ups == 1 else "Verify")],
+    )
+    analysed: list[str] = []
+
+    def analyzer(board, out_dir):
+        analysed.append(board["canvas"]["png"])
+        point = [[335.0, 544.0]] if len(analysed) == 1 else [[620.0, 410.0]]
+        return {"family": FAMILY_ELECTRICITY, "points": point, "detail": {"points": point}}
+
+    result = run_challenge(
+        page,
+        frame,
+        tmp_path,
+        submit=True,
+        analyzers={FAMILY_ELECTRICITY: analyzer},
+        max_pages=2,
+    )
+
+    assert result["exit_code"] == EXIT_OK
+    assert len(analysed) == 2
+    assert analysed[0] != analysed[1]
+    assert [page_info["button"] for page_info in result["pages"]] == ["Next", "Verify"]
+    assert len(page.mouse_downs()) == 4  # point+Next, point+Verify
+    assert all(click["kind"] == "canvas" for click in result["clicks"])
+    assert result["pages"][0]["points"] == [[335.0, 544.0]]
+    assert result["pages"][1]["points"] == [[620.0, 410.0]]
+    assert result["token"] is True
+    assert result["passed"] is True
+
+
+def test_default_analyzers_register_electricity_family():
+    assert FAMILY_ELECTRICITY in DEFAULT_ANALYZERS
+    assert callable(DEFAULT_ANALYZERS[FAMILY_ELECTRICITY])
+
+
 # ---------------------------------------------------------------------------
 # Fail-closed paths
 # ---------------------------------------------------------------------------
@@ -885,6 +979,31 @@ def test_response_recorder_ignores_unparseable_or_failed_login():
     assert [e["has_success"] for e in events] == [False, False]
 
 
+def test_response_recorder_keeps_safe_error_codes_without_echoing_text():
+    events: list[dict] = []
+    recorder = make_response_recorder(events, login_state={})
+    recorder(
+        FakeResponse(
+            "https://authenticate.riotgames.com/api/v1/login",
+            status=200,
+            method="PUT",
+            data={
+                "type": "response",
+                "error": {
+                    "captcha": "invalid",
+                    "message": "User errgoubmehdidada: bad password hunter2",
+                    "username": "errgoubmehdidada",
+                },
+            },
+        )
+    )
+    assert events[0]["has_success"] is False
+    assert events[0]["error"] == {"type": "response", "error": {"captcha": "invalid"}}
+    dumped = json.dumps(events)
+    assert "errgoubmehdidada" not in dumped
+    assert "hunter2" not in dumped
+
+
 def test_wait_login_result_reports_put_success():
     class P:
         url = "https://authenticate.riotgames.com/login"
@@ -908,6 +1027,71 @@ def test_wait_login_result_reports_put_success():
     assert result["method"] == "PUT"
     assert result["has_success"] is True
     assert "login_token" not in json.dumps(result)
+
+
+def test_wait_login_result_waits_past_get_until_put_success():
+    events: list[dict] = [
+        {"path": "/api/v1/login", "status": 200, "method": "GET", "has_success": False}
+    ]
+
+    class P:
+        url = "https://authenticate.riotgames.com/login"
+
+        def __init__(self):
+            self.polls = 0
+
+        def wait_for_timeout(self, ms):
+            self.polls += 1
+            if self.polls == 2:
+                events.append(
+                    {
+                        "path": "/api/v1/login",
+                        "status": 200,
+                        "method": "PUT",
+                        "has_success": True,
+                    }
+                )
+
+    p = P()
+    result = wait_login_result(p, events, timeout=2.0)
+    assert p.polls == 2
+    assert result["posted"] is True
+    assert result["method"] == "PUT"
+    assert result["status"] == 200
+    assert result["has_success"] is True
+
+
+def test_wait_login_result_get_only_times_out_unposted():
+    events: list[dict] = [
+        {"path": "/api/v1/login", "status": 200, "method": "GET", "has_success": False}
+    ]
+
+    class P:
+        url = "https://authenticate.riotgames.com/login"
+
+        def wait_for_timeout(self, ms):
+            pass
+
+    result = wait_login_result(P(), events, timeout=0.0)
+    assert result["posted"] is False
+    assert result["method"] == ""
+    assert result["status"] is None
+    assert result["has_success"] is False
+    assert result["redirected"] is False
+
+
+def test_wait_login_result_detects_redirect_after_solve():
+    class P:
+        url = "https://authenticate.riotgames.com/login"
+
+        def wait_for_timeout(self, ms):
+            self.url = "https://play.riotgames.com/"
+
+    p = P()
+    result = wait_login_result(p, [], timeout=2.0)
+    assert result["posted"] is False
+    assert result["redirected"] is True
+    assert result["url"] == "https://play.riotgames.com/"
 
 
 def test_display_name_from_userinfo_prefers_acct_fields():
