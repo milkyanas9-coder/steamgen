@@ -35,18 +35,33 @@ CAPTURES = {
     else ROOT / "artifacts" / "runs" / "riot_solve" / "20261219_132206" / "canvas.png",
 }
 
-# Approximate 4x4 cell centres on the 1000x940 canvas backing.  The perspective
-# grid spans roughly x 170..840 and y 280..860; nearest-centre lookup is enough
-# to say which cell a returned click point landed in.
+# Fallback 4x4 cell centres on the 1000x940 canvas backing when a test only has
+# a point.  Captured boards differ in perspective, so tests that call the
+# solver pass the detected ``detail["grid_points"]`` lattice instead.
 _CELL_X = [170.0 + (c + 0.5) * 167.5 for c in range(4)]
 _CELL_Y = [280.0 + (r + 0.5) * 145.0 for r in range(4)]
 CELL_CENTRES = [[(x, y) for x in _CELL_X] for y in _CELL_Y]
 EXPECTED_CELL = (0, 1)  # zero-based (row, column) -> R1C2
 
 
-def nearest_cell(point) -> tuple[int, int]:
+def nearest_cell(point, grid_points=None) -> tuple[int, int]:
     x, y = float(point[0]), float(point[1])
     best = None
+    if grid_points:
+        for r in range(4):
+            for c in range(4):
+                quad = (
+                    grid_points[r][c],
+                    grid_points[r][c + 1],
+                    grid_points[r + 1][c + 1],
+                    grid_points[r + 1][c],
+                )
+                cx = sum(float(p[0]) for p in quad) / 4.0
+                cy = sum(float(p[1]) for p in quad) / 4.0
+                distance = (x - cx) ** 2 + (y - cy) ** 2
+                if best is None or distance < best[0]:
+                    best = (distance, r, c)
+        return best[1], best[2]
     for r, row in enumerate(CELL_CENTRES):
         for c, (cx, cy) in enumerate(row):
             distance = (x - cx) ** 2 + (y - cy) ** 2
@@ -133,7 +148,8 @@ def test_synthetic_odd_row_picks_the_odd_object():
     point = out["points"][0]
     assert 0.0 <= point[0] < 1000.0
     assert 0.0 <= point[1] < 1000.0
-    assert nearest_cell(point) == (2, 3)
+    assert nearest_cell(point, out["detail"].get("grid_points")) == (2, 3)
+    assert out["detail"].get("selected") == [3, 4]
 
 
 def test_synthetic_odd_row_writes_debug_overlay(tmp_path):
@@ -167,6 +183,7 @@ def test_captured_odd_row_board_picks_top_row_second_column(name):
     point = out["points"][0]
     assert 0.0 <= point[0] < 1000.0
     assert 0.0 <= point[1] < 940.0
-    assert nearest_cell(point) == EXPECTED_CELL
+    assert nearest_cell(point, out["detail"].get("grid_points")) == EXPECTED_CELL
+    assert out["detail"].get("selected") == [1, 2]
     assert isinstance(out["scores"], dict) and out["scores"]
     assert len(out["rows"]) == 4
