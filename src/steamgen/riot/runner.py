@@ -1670,8 +1670,59 @@ def run_session(args: argparse.Namespace) -> tuple[int, dict]:
         )
         page = context.new_page()
         events: list[dict] = []
+        login_requests: list[dict] = []
         login_state: dict = {}
         page.on("response", make_response_recorder(events, login_state=login_state))
+
+        def _record_login_request(request) -> None:
+            try:
+                url = request.url or ""
+                method = str(request.method or "").upper()
+            except Exception:  # noqa: BLE001
+                return
+            if "/api/v1/login" not in url or method not in ("PUT", "POST"):
+                return
+            info: dict = {"method": method, "keys": [], "fields": {}}
+            try:
+                raw = request.post_data or ""
+                data = json.loads(raw) if raw else None
+            except Exception:  # noqa: BLE001
+                data = None
+            if isinstance(data, dict):
+                info["keys"] = sorted(str(k) for k in data.keys())
+
+                def describe(field: str, value: Any) -> Any:
+                    key = field.lower()
+                    if "pass" in key:
+                        return {
+                            "len": len(value) if isinstance(value, str) else None,
+                            "matches_env": value == password,
+                        }
+                    if key in ("username", "user", "email", "login"):
+                        return {
+                            "len": len(value) if isinstance(value, str) else None,
+                            "matches_env": value == user,
+                        }
+                    if any(part in key for part in ("captcha", "token", "response")):
+                        if isinstance(value, str):
+                            return {"len": len(value), "present": bool(value)}
+                    if isinstance(value, dict):
+                        nested = {
+                            str(k): describe(str(k), v) for k, v in value.items()
+                        }
+                        return {"keys": sorted(nested), "fields": nested}
+                    if isinstance(value, (bool, int, float, type(None))):
+                        return value
+                    if isinstance(value, str) and len(value) <= 40:
+                        return value
+                    return type(value).__name__
+
+                info["fields"] = {
+                    str(k): describe(str(k), v) for k, v in data.items()
+                }
+            login_requests.append(info)
+
+        page.on("request", _record_login_request)
         try:
             sign_in(page, user, password)
             frame = wait_challenge(page, timeout=args.timeout)
@@ -1727,7 +1778,9 @@ def run_session(args: argparse.Namespace) -> tuple[int, dict]:
                         safe_events.append(safe_evt)
                     login["events"] = safe_events
                     write_json(out_root / "login_events.json", safe_events)
+                    write_json(out_root / "login_request.json", login_requests)
                     summary["login"] = login
+                    summary["login_requests"] = login_requests
                     if login.get("has_success"):
                         try:
                             identity = fetch_display_name(context.request, login_state)
