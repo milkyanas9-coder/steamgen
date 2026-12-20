@@ -2675,6 +2675,14 @@ class FakeNativeChrome:
         self.events.append(("wait", prefix))
         return self._plan().get("titles", {}).get(prefix, True)
 
+    def wait_for_any_title(self, prefixes, *, timeout=30.0, poll=0.25):
+        self.events.append(("wait_any", tuple(prefixes)))
+        return self._plan().get("outcome")
+
+    def wait_for_signin_button(self, *, timeout=25.0, poll=0.25):
+        self.events.append(("wait_signin_button",))
+        return self._plan().get("signin_button", True)
+
     def focus(self):
         self.events.append(("focus",))
         return self._plan().get("focus", True)
@@ -2694,6 +2702,14 @@ class FakeNativeChrome:
     def snapshot(self, name, *, redact=()):
         self.events.append(("snapshot", name, tuple(redact)))
         return None
+
+    def has_auth_session(self):
+        self.events.append(("has_auth_session",))
+        # Before any click this models a pre-existing profile session; after
+        # the form interaction it models the cookies stored post-login.
+        if not self.clicks:
+            return bool(self._plan().get("existing_session", False))
+        return self._plan().get("auth_session", True)
 
     def close(self):
         self.events.append(("close",))
@@ -2724,38 +2740,51 @@ def _run_native(tmp_path, monkeypatch, plan, extra_args=()):
     return rr, code, summary, out, profile, FakeNativeChrome.last
 
 
-def test_native_session_submits_once_and_stops_at_verification(tmp_path, monkeypatch):
+def test_native_session_signs_in_via_main_site_without_otp(tmp_path, monkeypatch):
     from steamgen.riot.native_chrome import (
         COORD_PASSWORD,
         COORD_REMEMBER,
+        COORD_SIGNIN,
         COORD_SUBMIT,
         COORD_USERNAME,
-        VERIFICATION_TITLE,
+        RIOT_HOME_TITLE,
     )
 
     rr, code, summary, out, profile, chrome = _run_native(
         tmp_path,
         monkeypatch,
-        {"titles": {"Sign in": True, VERIFICATION_TITLE: True}},
+        {
+            "titles": {RIOT_HOME_TITLE: True, "Sign in": True},
+            "signin_button": True,
+            "outcome": RIOT_HOME_TITLE,
+        },
         ("--submit", "--timeout", "1"),
     )
-    assert code == EXIT_VERIFICATION_REQUIRED == 8
+    assert code == EXIT_OK == 0
     assert chrome is not None
     prof, url, outdir, chrome_path, _ = chrome.launch_args
     assert prof == profile
-    assert url == rr.NATIVE_ACCOUNT_URL == "https://account.riotgames.com/"
+    assert url == rr.NATIVE_HOME_URL == "https://www.riotgames.com/en"
     assert outdir == out
     assert chrome_path == rr.CHROME
     assert chrome.typed == ["dummy-user", "dummy-pass-123"]
     assert chrome.clicks == [
+        COORD_SIGNIN,
         COORD_USERNAME,
         COORD_PASSWORD,
         COORD_REMEMBER,
         COORD_SUBMIT,
     ]
     assert chrome.clicks.count(COORD_SUBMIT) == 1
-    actions = [e[0] for e in chrome.events if e[0] != "wait"]
+    actions = [
+        e[0]
+        for e in chrome.events
+        if e[0] in ("focus", "snapshot", "click", "type")
+    ]
     assert actions == [
+        "focus",
+        "snapshot",
+        "click",
         "focus",
         "snapshot",
         "click",
@@ -2769,23 +2798,26 @@ def test_native_session_submits_once_and_stops_at_verification(tmp_path, monkeyp
     ]
     names = [e[1] for e in chrome.events if e[0] == "snapshot"]
     assert names == [
+        "native_home.png",
         "native_ready.png",
         "native_filled.png",
-        "native_verification.png",
+        "native_logged_in.png",
     ]
-    # Snapshot redactions are always passed so credentials/email never persist.
-    for evt in chrome.events:
-        if evt[0] == "snapshot":
-            assert len(evt[2]) == 2
-    # Verification gate leaves the window open for the operator.
-    assert chrome.closed is False
+    snapshots = [e for e in chrome.events if e[0] == "snapshot"]
+    assert snapshots[0][2] == ()  # public homepage, no credentials yet
+    for evt in snapshots[1:]:
+        assert len(evt[2]) == 2  # form + password popup redacted
+    # Successful main-site login closes the window (cookies persist on disk).
+    assert chrome.closed is True
     assert summary["engine"] == "native"
     assert summary["login"]["posted"] is True
-    assert summary["login"]["verification_required"] is True
-    assert summary["error"] == "email verification required"
-    assert summary["exit_code"] == EXIT_VERIFICATION_REQUIRED
+    assert summary["login"]["has_success"] is True
+    assert summary["login"]["verification_required"] is False
+    assert summary["login"]["flow"] == "riotgames.com"
+    assert summary["error"] is None
+    assert summary["exit_code"] == EXIT_OK
     saved = json.loads((out / "summary.json").read_text(encoding="utf-8"))
-    assert saved["login"]["verification_required"] is True
+    assert saved["login"]["has_success"] is True
     assert json.loads((out / "login_events.json").read_text(encoding="utf-8")) == []
     assert json.loads((out / "login_request.json").read_text(encoding="utf-8")) == []
     for path in out.rglob("*"):
@@ -2795,40 +2827,77 @@ def test_native_session_submits_once_and_stops_at_verification(tmp_path, monkeyp
             assert b"dummy-user" not in blob
 
 
-def test_native_capture_only_loads_form_without_typing_or_clicking(tmp_path, monkeypatch):
+def test_native_verification_gate_leaves_window_open(tmp_path, monkeypatch):
+    from steamgen.riot.native_chrome import RIOT_HOME_TITLE, VERIFICATION_TITLE
+
     rr, code, summary, _out, _profile, chrome = _run_native(
         tmp_path,
         monkeypatch,
-        {"titles": {"Sign in": True}},
+        {
+            "titles": {RIOT_HOME_TITLE: True, "Sign in": True},
+            "signin_button": True,
+            "outcome": VERIFICATION_TITLE,
+        },
+        ("--submit", "--timeout", "1"),
+    )
+    assert code == EXIT_VERIFICATION_REQUIRED == 8
+    assert chrome.closed is False
+    assert [e[1] for e in chrome.events if e[0] == "snapshot"] == [
+        "native_home.png",
+        "native_ready.png",
+        "native_filled.png",
+        "native_verification.png",
+    ]
+    assert summary["login"]["posted"] is True
+    assert summary["login"]["verification_required"] is True
+    assert summary["error"] == "email verification required"
+    assert summary["exit_code"] == EXIT_VERIFICATION_REQUIRED
+    assert summary["pid"] == 4321
+
+
+def test_native_capture_only_loads_home_without_typing_or_clicking(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot.native_chrome import RIOT_HOME_TITLE
+
+    rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {"titles": {RIOT_HOME_TITLE: True}, "signin_button": True},
     )
     assert code == EXIT_OK
     assert chrome.typed == []
     assert chrome.clicks == []
-    assert [e[1] for e in chrome.events if e[0] == "snapshot"] == ["native_ready.png"]
+    assert [e[1] for e in chrome.events if e[0] == "snapshot"] == ["native_home.png"]
     assert chrome.closed is True
     assert summary["login"]["posted"] is False
     assert summary["error"] is None
 
 
 def test_native_focus_failure_refuses_to_type_or_submit(tmp_path, monkeypatch):
+    from steamgen.riot.native_chrome import RIOT_HOME_TITLE
+
     rr, code, summary, _out, _profile, chrome = _run_native(
         tmp_path,
         monkeypatch,
-        {"titles": {"Sign in": True}, "focus": False},
+        {"titles": {RIOT_HOME_TITLE: True}, "focus": False},
         ("--submit",),
     )
     assert code == EXIT_ERROR
     assert chrome.typed == []
     assert chrome.clicks == []
+    assert not any(e[0] == "wait_signin_button" for e in chrome.events)
     assert chrome.closed is True
     assert "focus" in summary["error"]
 
 
-def test_native_refuses_when_signin_form_does_not_load(tmp_path, monkeypatch):
+def test_native_refuses_when_homepage_does_not_load(tmp_path, monkeypatch):
+    from steamgen.riot.native_chrome import RIOT_HOME_TITLE
+
     rr, code, summary, _out, _profile, chrome = _run_native(
         tmp_path,
         monkeypatch,
-        {"titles": {"Sign in": False}},
+        {"titles": {RIOT_HOME_TITLE: False}},
         ("--submit",),
     )
     assert code == EXIT_ERROR
@@ -2838,28 +2907,168 @@ def test_native_refuses_when_signin_form_does_not_load(tmp_path, monkeypatch):
         "native_loaded.png"
     ]
     assert chrome.closed is True
-    assert "did not load" in summary["error"]
+    assert "homepage did not load" in summary["error"]
 
 
-def test_native_timeout_after_submit_never_retries_and_closes(tmp_path, monkeypatch):
-    from steamgen.riot.native_chrome import COORD_SUBMIT, VERIFICATION_TITLE
+def test_native_refuses_when_signin_button_missing(tmp_path, monkeypatch):
+    from steamgen.riot.native_chrome import RIOT_HOME_TITLE
 
     rr, code, summary, _out, _profile, chrome = _run_native(
         tmp_path,
         monkeypatch,
-        {"titles": {"Sign in": True, VERIFICATION_TITLE: False}},
+        {"titles": {RIOT_HOME_TITLE: True}, "signin_button": False},
+        ("--submit",),
+    )
+    assert code == EXIT_ERROR
+    assert chrome.typed == []
+    assert chrome.clicks == []
+    assert [e[1] for e in chrome.events if e[0] == "snapshot"] == [
+        "native_loaded.png"
+    ]
+    assert chrome.closed is True
+    assert "Sign In button did not appear" in summary["error"]
+
+
+def test_native_refuses_when_signin_form_does_not_load(tmp_path, monkeypatch):
+    from steamgen.riot.native_chrome import COORD_SIGNIN, RIOT_HOME_TITLE
+
+    rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {"titles": {RIOT_HOME_TITLE: True, "Sign in": False}},
+        ("--submit",),
+    )
+    assert code == EXIT_ERROR
+    assert chrome.typed == []
+    assert chrome.clicks == [COORD_SIGNIN]
+    assert [e[1] for e in chrome.events if e[0] == "snapshot"] == [
+        "native_home.png",
+        "native_loaded.png",
+    ]
+    assert chrome.closed is True
+    assert "sign-in form did not load" in summary["error"]
+
+
+def test_native_timeout_after_submit_never_retries_and_closes(tmp_path, monkeypatch):
+    from steamgen.riot.native_chrome import COORD_SUBMIT, RIOT_HOME_TITLE
+
+    rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {"titles": {RIOT_HOME_TITLE: True, "Sign in": True}, "outcome": None},
         ("--submit", "--timeout", "1"),
     )
     assert code == EXIT_LOGIN_FAILED
     assert [c for c in chrome.clicks if c == COORD_SUBMIT] == [COORD_SUBMIT]
     assert [e[1] for e in chrome.events if e[0] == "snapshot"] == [
+        "native_home.png",
         "native_ready.png",
         "native_filled.png",
         "native_after_login.png",
     ]
     assert chrome.closed is True
-    assert "login" not in summary
-    assert "verification" in summary["error"]
+    assert summary["login"]["posted"] is True
+    assert summary["login"]["has_success"] is False
+    assert summary["login"]["verification_required"] is False
+    assert "did not reach" in summary["error"]
+
+
+def test_native_existing_profile_session_skips_login_without_typing(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot.native_chrome import RIOT_HOME_TITLE
+
+    rr, code, summary, out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {
+            "titles": {RIOT_HOME_TITLE: True},
+            "existing_session": True,
+            "signin_button": False,
+        },
+        ("--submit", "--timeout", "1"),
+    )
+    assert code == EXIT_OK
+    assert chrome.typed == []
+    assert chrome.clicks == []
+    assert chrome.closed is True
+    assert [e[1] for e in chrome.events if e[0] == "snapshot"] == [
+        "native_logged_in.png"
+    ]
+    assert summary["login"]["posted"] is False
+    assert summary["login"]["has_success"] is True
+    assert summary["login"]["already_logged_in"] is True
+    assert summary["error"] is None
+    assert json.loads((out / "summary.json").read_text(encoding="utf-8"))[
+        "login"
+    ]["already_logged_in"] is True
+
+
+def test_native_homepage_without_stored_session_is_not_success(tmp_path, monkeypatch):
+    from steamgen.riot.native_chrome import COORD_SUBMIT, RIOT_HOME_TITLE
+
+    rr, code, summary, out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {
+            "titles": {RIOT_HOME_TITLE: True, "Sign in": True},
+            "signin_button": True,
+            "outcome": RIOT_HOME_TITLE,
+            "auth_session": False,
+        },
+        ("--submit", "--timeout", "1"),
+    )
+    assert code == EXIT_LOGIN_FAILED
+    assert [c for c in chrome.clicks if c == COORD_SUBMIT] == [COORD_SUBMIT]
+    assert chrome.closed is True
+    assert summary["login"]["posted"] is True
+    assert summary["login"]["has_success"] is False
+    assert summary["login"]["verification_required"] is False
+    assert "without storing a login session" in summary["error"]
+    assert json.loads((out / "summary.json").read_text(encoding="utf-8"))[
+        "login"
+    ]["has_success"] is False
+
+
+def test_native_profile_has_auth_session_reads_only_cookie_metadata(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+    import time
+
+    from steamgen.riot import native_chrome as nc
+
+    profile = tmp_path / "profile"
+    db = profile / "Default" / "Network" / "Cookies"
+    db.parent.mkdir(parents=True)
+    con = sqlite3.connect(db)
+    con.execute(
+        "create table cookies (host_key text, name text, expires_utc integer, value text)"
+    )
+    future = int((time.time() + 86400 + 11644473600) * 1_000_000)
+    past = int((time.time() - 86400 + 11644473600) * 1_000_000)
+    con.execute(
+        "insert into cookies values (?,?,?,?)",
+        (".riotgames.com", "__Secure-access_token", future, "secret-value"),
+    )
+    con.commit()
+    con.close()
+    assert nc.profile_has_auth_session(profile) is True
+
+    con = sqlite3.connect(db)
+    con.execute("delete from cookies")
+    con.execute(
+        "insert into cookies values (?,?,?,?)",
+        (".riotgames.com", "__Secure-access_token", past, "secret-value"),
+    )
+    con.execute(
+        "insert into cookies values (?,?,?,?)",
+        (".example.com", "__Secure-session_state", future, "secret-value"),
+    )
+    con.commit()
+    con.close()
+    assert nc.profile_has_auth_session(profile) is False
+    assert nc.profile_has_auth_session(tmp_path / "missing-profile") is False
 
 
 def test_native_rejects_fresh_profile_without_launching(tmp_path, monkeypatch):

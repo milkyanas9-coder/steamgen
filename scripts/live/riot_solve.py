@@ -6,7 +6,7 @@ and writes the click plan without touching the board.
     $env:RIOT_USER="..."; $env:RIOT_PASS="..."
     python scripts/live/riot_solve.py                       # plan only (Playwright)
     python scripts/live/riot_solve.py --submit              # answer the challenge (Playwright)
-    python scripts/live/riot_solve.py --native --submit     # plain Chrome login, stops at email gate
+    python scripts/live/riot_solve.py --native --submit     # plain Chrome via riotgames.com Sign In
 
 Artifacts: ``artifacts/runs/riot_solve/<stamp>/``.
 """

@@ -327,14 +327,23 @@ submission, with no visible hCaptcha challenge.  The Playwright/CDP path
 visible hCaptcha (`token=true`, `passed=true`), but Riot answered
 `PUT /api/v1/login` with HTTP 200 `{"type":"auth","error":"auth_failure"}`
 for the same valid credentials; CDP-controlled browsers tripped hCaptcha's
-automation risk signal.  The runner now has a `--native --submit` engine
-(`steamgen.riot.native_chrome`): plain system Chrome, dedicated persistent
-profile `%LOCALAPPDATA%\steamgen\riot-profile-native`, no CDP/automation
-flags, foreground-checked OS input, exactly one Sign In click, and it stops at
-the email gate with exit code `8`, leaving that window open for the operator
-to enter the emailed code.  The Playwright engine remains for hCaptcha board
-capture/research.  No credentials/tokens/cookies are written to artifacts
-(native snapshots redact the credential form and Chrome password popup).
+automation risk signal.  Starting from `https://www.riotgames.com/en` and
+clicking the header **Sign In** uses the web SSO flow (`prod-xsso-riotgames`)
+and, in a plain-Chrome OS-input test, returned to the homepage logged in in
+~3 s with **no email-code prompt**; the profile stored Riot's SSO session
+cookies (`__Secure-access_token`, `__Secure-session_state`, xsso refresh
+token).  The `--native --submit` engine (`steamgen.riot.native_chrome`) now
+uses this main-site flow: plain system Chrome, dedicated persistent profile
+`%LOCALAPPDATA%\steamgen\riot-profile-native`, no CDP/automation flags,
+foreground-checked OS input, exactly one Sign In click, and post-login
+verification that the profile holds an unexpired Riot session cookie (metadata
+only; values never read/logged).  If Riot ever still shows the email gate it
+stops there with exit code `8`, leaving that window open for the operator to
+enter the emailed code; an existing unexpired profile session is reported as
+success without typing credentials.  The Playwright engine remains for
+hCaptcha board capture/research.  No credentials/tokens/cookies are written to
+artifacts (native snapshots redact the credential form and Chrome password
+popup).
 
 ### 9a. Canvas animal sticker scene 🟡
 

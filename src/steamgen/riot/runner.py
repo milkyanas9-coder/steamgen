@@ -4,13 +4,15 @@ Two engines are available:
 
 ``--native`` (recommended for real logins, Windows)
     Launches plain system Chrome on a dedicated persistent profile (no
-    Playwright/CDP, no automation flags) at ``https://account.riotgames.com/``
-    and fills/submits the Riot sign-in form with OS-level keyboard/mouse
-    input.  The invisible hCaptcha passes without a challenge (CDP-controlled
-    browsers trigger a visible challenge and Riot answers ``auth_failure``
-    even for valid credentials) and the runner stops at the emailed-code
-    ``Verification Required`` screen, leaving that window open for the
-    operator.  Never submits more than once.
+    Playwright/CDP, no automation flags) at ``https://www.riotgames.com/en``,
+    clicks the site's Sign In button, and fills/submits Riot's sign-in form
+    with OS-level keyboard/mouse input.  The invisible hCaptcha passes without
+    a challenge (CDP-controlled browsers trigger a visible challenge and Riot
+    answers ``auth_failure`` even for valid credentials).  Riot's main-site
+    web SSO flow returns logged in without an emailed-code prompt (unlike the
+    ``account.riotgames.com`` flow); if Riot ever does show the emailed-code
+    ``Verification Required`` screen, the runner stops there and leaves that
+    window open for the operator.  Never submits more than once.
 
 ``playwright`` (default, hCaptcha board research)
     Opens Riot's web SSO sign-in page (``prod-xsso-riotgames``) with a fresh
@@ -102,10 +104,12 @@ from steamgen.riot.board import (
 from steamgen.riot.native_chrome import (
     COORD_PASSWORD,
     COORD_REMEMBER,
+    COORD_SIGNIN,
     COORD_SUBMIT,
     COORD_USERNAME,
     REDACT_FORM_BOX,
     REDACT_POPUP_BOX,
+    RIOT_HOME_TITLE,
     SIGNIN_TITLE,
     VERIFICATION_TITLE,
     NativeChrome,
@@ -149,7 +153,7 @@ NATIVE_PROFILE_DIR = (
     / "steamgen"
     / "riot-profile-native"
 )
-NATIVE_ACCOUNT_URL = "https://account.riotgames.com/"
+NATIVE_HOME_URL = "https://www.riotgames.com/en"
 
 USER_SELECTOR = 'input[data-testid="input-username"]'
 PASS_SELECTOR = 'input[data-testid="input-password"]'
@@ -2058,15 +2062,18 @@ def run_native_session(
     out_root: Path,
     summary: dict,
 ) -> int:
-    """Plain-Chrome (no CDP) login via OS input; stop at the email gate.
+    """Plain-Chrome (no CDP) login via OS input through riotgames.com.
 
     A CDP-controlled browser always triggers hCaptcha's visible challenge and
     Riot answers ``auth_failure`` even for valid credentials.  This path
     launches system Chrome exactly like a user would (dedicated persistent
-    profile, no automation flags), types the credentials with real OS input
-    only while the window is foreground, clicks Sign In exactly once, and
-    stops when the window title shows Riot's emailed-code verification screen.
-    That window is left open for the operator; every other outcome closes it.
+    profile, no automation flags), opens ``https://www.riotgames.com/en``,
+    clicks the homepage Sign In button, types the credentials with real OS
+    input only while the window is foreground, and clicks the form's Sign In
+    button exactly once.  The main-site web SSO flow normally returns to the
+    Riot homepage logged in without an emailed-code prompt (exit 0).  If Riot
+    still shows the emailed-code verification screen, the runner stops there
+    (exit 8) and leaves that window open for the operator.  Never retries.
     """
     summary["engine"] = "native"
     summary["profile"] = "persistent"
@@ -2105,17 +2112,17 @@ def run_native_session(
     try:
         chrome = NativeChrome.launch(
             profile_dir,
-            NATIVE_ACCOUNT_URL,
+            NATIVE_HOME_URL,
             out_root,
             chrome_path=CHROME,
             window_timeout=form_timeout,
         )
-        if not chrome.wait_for_title(SIGNIN_TITLE, timeout=form_timeout):
+        if not chrome.wait_for_title(RIOT_HOME_TITLE, timeout=form_timeout):
             _native_snapshot(chrome, "native_loaded.png", redact)
             summary.update(
                 {
                     "error": (
-                        "Riot sign-in form did not load; refusing to submit "
+                        "Riot homepage did not load; refusing to submit "
                         "credentials"
                     ),
                     "exit_code": EXIT_ERROR,
@@ -2135,13 +2142,53 @@ def run_native_session(
             )
             print(summary["error"], flush=True)
             return EXIT_ERROR
-        _native_snapshot(chrome, "native_ready.png", redact)
+        if args.submit and chrome.has_auth_session():
+            # The dedicated profile already holds an unexpired Riot session.
+            # If the header still shows SIGN IN the stored session is stale,
+            # so fall through to a normal single-submit login.
+            if not chrome.wait_for_signin_button(timeout=min(10.0, form_timeout)):
+                time.sleep(1.0)
+                _native_snapshot(chrome, "native_logged_in.png", redact)
+                summary["login"] = {
+                    "posted": False,
+                    "has_success": True,
+                    "already_logged_in": True,
+                    "verification_required": False,
+                    "engine": "native",
+                    "flow": "riotgames.com",
+                    "events": [],
+                }
+                summary["login_requests"] = []
+                write_json(out_root / "login_events.json", [])
+                write_json(out_root / "login_request.json", [])
+                summary["error"] = None
+                summary["exit_code"] = EXIT_OK
+                print(
+                    "Riot profile already signed in; credentials not submitted",
+                    flush=True,
+                )
+                return EXIT_OK
+        if not chrome.wait_for_signin_button(timeout=form_timeout):
+            _native_snapshot(chrome, "native_loaded.png", redact)
+            summary.update(
+                {
+                    "error": (
+                        "Riot homepage Sign In button did not appear; "
+                        "refusing to submit credentials"
+                    ),
+                    "exit_code": EXIT_ERROR,
+                }
+            )
+            print(summary["error"], flush=True)
+            return EXIT_ERROR
+        _native_snapshot(chrome, "native_home.png", ())
 
         if not args.submit:
             summary["login"] = {
                 "posted": False,
                 "verification_required": False,
                 "engine": "native",
+                "flow": "riotgames.com",
                 "events": [],
             }
             summary["login_requests"] = []
@@ -2149,11 +2196,50 @@ def run_native_session(
             write_json(out_root / "login_request.json", [])
             summary["exit_code"] = EXIT_OK
             print(
-                "native capture-only: Riot sign-in form loaded; credentials "
-                "not entered (pass --submit to sign in once)",
+                "native capture-only: Riot homepage loaded; credentials not "
+                "entered (pass --submit to sign in once)",
                 flush=True,
             )
             return EXIT_OK
+
+        if not chrome.click_ref(*COORD_SIGNIN):
+            summary.update(
+                {
+                    "error": (
+                        "could not click Sign In on the Riot homepage; "
+                        "aborted before credentials"
+                    ),
+                    "exit_code": EXIT_ERROR,
+                }
+            )
+            print(summary["error"], flush=True)
+            return EXIT_ERROR
+        if not chrome.wait_for_title(SIGNIN_TITLE, timeout=form_timeout):
+            _native_snapshot(chrome, "native_loaded.png", redact)
+            summary.update(
+                {
+                    "error": (
+                        "Riot sign-in form did not load; refusing to submit "
+                        "credentials"
+                    ),
+                    "exit_code": EXIT_ERROR,
+                }
+            )
+            print(summary["error"], flush=True)
+            return EXIT_ERROR
+        if not chrome.focus():
+            summary.update(
+                {
+                    "error": (
+                        "could not focus the Riot sign-in window; "
+                        "refusing to type credentials"
+                    ),
+                    "exit_code": EXIT_ERROR,
+                }
+            )
+            print(summary["error"], flush=True)
+            return EXIT_ERROR
+        _native_snapshot(chrome, "native_ready.png", redact)
 
         for label, coord, value in (
             ("username", COORD_USERNAME, user),
@@ -2194,16 +2280,70 @@ def run_native_session(
             print(summary["error"], flush=True)
             return EXIT_ERROR
 
-        # Exactly one submission; never re-click on timeout or error.
-        verification = chrome.wait_for_title(VERIFICATION_TITLE, timeout=timeout)
+        # Exactly one submission; never re-click on timeout or error.  The
+        # main-site flow normally redirects back to the Riot homepage logged
+        # in; an unexpected OTP gate still stops safely.
+        outcome = chrome.wait_for_any_title(
+            (RIOT_HOME_TITLE, VERIFICATION_TITLE), timeout=timeout
+        )
 
-        if verification:
+        if outcome == RIOT_HOME_TITLE:
+            # Let the full SSO redirect finish (login-token -> authorize ->
+            # xsso -> homepage) and Chrome flush the session cookies.
+            time.sleep(3.0)
+            _native_snapshot(chrome, "native_logged_in.png", redact)
+            chrome.close()
+            if not chrome.has_auth_session():
+                summary["login"] = {
+                    "posted": True,
+                    "has_success": False,
+                    "verification_required": False,
+                    "engine": "native",
+                    "flow": "riotgames.com",
+                    "events": [],
+                }
+                summary["login_requests"] = []
+                write_json(out_root / "login_events.json", [])
+                write_json(out_root / "login_request.json", [])
+                summary.update(
+                    {
+                        "error": (
+                            "Riot returned to the homepage without storing a "
+                            "login session"
+                        ),
+                        "exit_code": EXIT_LOGIN_FAILED,
+                    }
+                )
+                print(summary["error"], flush=True)
+                return EXIT_LOGIN_FAILED
+            summary["login"] = {
+                "posted": True,
+                "has_success": True,
+                "verification_required": False,
+                "engine": "native",
+                "flow": "riotgames.com",
+                "events": [],
+            }
+            summary["login_requests"] = []
+            write_json(out_root / "login_events.json", [])
+            write_json(out_root / "login_request.json", [])
+            summary["error"] = None
+            summary["exit_code"] = EXIT_OK
+            print(
+                "Riot login succeeded via riotgames.com Sign In (no email "
+                "verification prompt)",
+                flush=True,
+            )
+            return EXIT_OK
+
+        if outcome == VERIFICATION_TITLE:
             _native_snapshot(chrome, "native_verification.png", redact)
             summary["login"] = {
                 "posted": True,
                 "verification_required": True,
                 "verification_method": "email",
                 "engine": "native",
+                "flow": "riotgames.com",
                 "events": [],
             }
             summary["login_requests"] = []
@@ -2221,9 +2361,20 @@ def run_native_session(
             return EXIT_VERIFICATION_REQUIRED
 
         _native_snapshot(chrome, "native_after_login.png", redact)
+        summary["login"] = {
+            "posted": True,
+            "has_success": False,
+            "verification_required": False,
+            "engine": "native",
+            "flow": "riotgames.com",
+            "events": [],
+        }
+        summary["login_requests"] = []
+        write_json(out_root / "login_events.json", [])
+        write_json(out_root / "login_request.json", [])
         summary.update(
             {
-                "error": "login did not reach the email verification screen",
+                "error": "login did not reach a logged-in or verification screen",
                 "exit_code": EXIT_LOGIN_FAILED,
             }
         )
@@ -2257,10 +2408,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--native",
         action="store_true",
         help=(
-            "log in with a plain Chrome window driven by OS-level input "
-            "(no Playwright/CDP); hCaptcha passes invisibly and the run stops "
-            "at Riot's emailed-code screen. Windows only; needs --submit to "
-            "type credentials and submit once."
+            "log in via riotgames.com/en Sign In with a plain Chrome window "
+            "driven by OS-level input (no Playwright/CDP); hCaptcha passes "
+            "invisibly and the main-site flow normally logs in without OTP "
+            "(falls back to stopping at Riot's emailed-code screen). Windows "
+            "only; needs --submit to type credentials and submit once."
         ),
     )
     parser.add_argument("--headed", action="store_true", help="show the browser")

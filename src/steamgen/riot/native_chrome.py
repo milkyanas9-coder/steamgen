@@ -32,10 +32,15 @@ WINDOWS = sys.platform == "win32"
 # 1936x1048 capture (physical pixels, per-monitor DPI aware).  The Riot sign-in
 # card is fixed-width; coordinates are scaled from this reference.
 REF_SIZE = (1936, 1048)
+COORD_SIGNIN = (1825.0, 131.0)  # riotgames.com/en header SIGN IN button
 COORD_USERNAME = (960.0, 365.0)
 COORD_PASSWORD = (960.0, 424.0)
 COORD_REMEMBER = (709.0, 530.0)
 COORD_SUBMIT = (960.0, 772.0)
+
+# Red rectangle of the homepage SIGN IN button used to wait until the page has
+# painted before clicking it.
+SIGNIN_BUTTON_BOX = (1777, 112, 1881, 152)
 
 # Redaction rectangles in reference coordinates.
 # - credential band: username/password fields (+ remember row) before submit
@@ -43,8 +48,17 @@ COORD_SUBMIT = (960.0, 772.0)
 REDACT_FORM_BOX = (630, 315, 1310, 625)
 REDACT_POPUP_BOX = (1365, 60, 1850, 470)
 
+RIOT_HOME_TITLE = "Riot Games"
 SIGNIN_TITLE = "Sign in"
 VERIFICATION_TITLE = "Verification Required"
+
+# Cookies Riot's web SSO flow stores in the dedicated profile on a completed
+# sign-in.  Only their names/domains/expiry are inspected, never their values.
+AUTH_COOKIE_NAMES = (
+    "__Secure-access_token",
+    "__Secure-id_token",
+    "__Secure-session_state",
+)
 
 if WINDOWS:
     import ctypes.wintypes as wt
@@ -109,6 +123,67 @@ if WINDOWS:
 def available() -> bool:
     """True when the native Windows input path can be used."""
     return WINDOWS
+
+
+def profile_has_auth_session(profile_dir: Path) -> bool:
+    """True when the profile holds an unexpired Riot web SSO auth cookie.
+
+    Only cookie names, domains and expiry timestamps are queried from Chrome's
+    cookie database; cookie values are never read, logged or persisted.
+    """
+    import shutil  # noqa: PLC0415
+    import sqlite3  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    profile_dir = Path(profile_dir)
+    now_us = int((time.time() + 11644473600) * 1_000_000)  # Chrome epoch (1601)
+    placeholders = ",".join("?" for _ in AUTH_COOKIE_NAMES)
+    query = (
+        "select host_key, expires_utc from cookies "
+        f"where name in ({placeholders})"
+    )
+    for rel in ("Default/Network/Cookies", "Default/Cookies"):
+        path = profile_dir / rel
+        if not path.is_file():
+            continue
+        rows = None
+        try:
+            con = sqlite3.connect(
+                path.as_uri() + "?mode=ro", uri=True, timeout=1.0
+            )
+            try:
+                rows = con.execute(query, AUTH_COOKIE_NAMES).fetchall()
+            finally:
+                con.close()
+        except Exception:  # noqa: BLE001
+            rows = None
+        if rows is None:
+            # Chrome can hold an exclusive lock while running; query a temporary
+            # copy (deleted immediately) instead.
+            try:
+                with tempfile.TemporaryDirectory(prefix="steamgen-cookie-") as td:
+                    tmp = Path(td) / path.name
+                    shutil.copy2(path, tmp)
+                    journal = path.with_name(path.name + "-journal")
+                    if journal.is_file() and journal.stat().st_size:
+                        shutil.copy2(
+                            journal, tmp.with_name(tmp.name + "-journal")
+                        )
+                    con = sqlite3.connect(
+                        tmp.as_uri() + "?mode=ro", uri=True, timeout=1.0
+                    )
+                    try:
+                        rows = con.execute(query, AUTH_COOKIE_NAMES).fetchall()
+                    finally:
+                        con.close()
+            except Exception:  # noqa: BLE001
+                rows = []
+        for host, expires in rows:
+            if not str(host).endswith("riotgames.com"):
+                continue
+            if not expires or int(expires) >= now_us:
+                return True
+    return False
 
 
 def _find_chrome_window(pid: int) -> int | None:
@@ -346,6 +421,71 @@ class NativeChrome:
                 return False
             time.sleep(0.25)
 
+    def wait_for_any_title(
+        self,
+        prefixes: tuple[str, ...] | list[str],
+        *,
+        timeout: float = 30.0,
+        poll: float = 0.25,
+    ) -> str | None:
+        """Return the first prefix that matches the window title, or ``None``."""
+        items = list(prefixes)
+        needles = [str(p).lower() for p in items]
+        deadline = time.time() + max(0.0, timeout)
+        while True:
+            title = self.title().lower()
+            for prefix, needle in zip(items, needles):
+                if title.startswith(needle):
+                    return prefix
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return None
+            time.sleep(max(0.05, min(poll, remaining)))
+
+    def _signin_button_visible(self) -> bool:
+        """True when the red homepage SIGN IN button has painted."""
+        if not WINDOWS:
+            return False
+        try:
+            from PIL import ImageGrab  # noqa: PLC0415
+        except Exception:  # noqa: BLE001
+            return False
+        left, top, w, h = window_rect(self.hwnd)
+        if w <= 0 or h <= 0:
+            return False
+        try:
+            img = ImageGrab.grab(bbox=(left, top, left + w, top + h))
+        except Exception:  # noqa: BLE001
+            return False
+        x1 = max(0, int(SIGNIN_BUTTON_BOX[0] * (w / REF_SIZE[0])))
+        y1 = max(0, int(SIGNIN_BUTTON_BOX[1] * (h / REF_SIZE[1])))
+        x2 = min(w, int(SIGNIN_BUTTON_BOX[2] * (w / REF_SIZE[0])))
+        y2 = min(h, int(SIGNIN_BUTTON_BOX[3] * (h / REF_SIZE[1])))
+        if x2 <= x1 or y2 <= y1:
+            return False
+        try:
+            data = img.crop((x1, y1, x2, y2)).convert("RGB").tobytes()
+        except Exception:  # noqa: BLE001
+            return False
+        red = total = 0
+        for i in range(0, len(data) - 2, 12):  # sample every 4th pixel
+            r, g, b = data[i], data[i + 1], data[i + 2]
+            total += 1
+            if r > 150 and r > g * 1.4 and r > b * 1.4:
+                red += 1
+        return total > 0 and (red / total) >= 0.25
+
+    def wait_for_signin_button(self, *, timeout: float = 25.0, poll: float = 0.25) -> bool:
+        """Wait until the riotgames.com homepage has painted its SIGN IN button."""
+        deadline = time.time() + max(0.0, timeout)
+        while True:
+            if self._signin_button_visible():
+                return True
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return False
+            time.sleep(max(0.05, min(poll, remaining)))
+
     def focus(self) -> bool:
         return maximize_and_focus(self.hwnd)
 
@@ -355,6 +495,10 @@ class NativeChrome:
 
     def type_text(self, text: str) -> bool:
         return type_text_checked(self.hwnd, text)
+
+    def has_auth_session(self) -> bool:
+        """True when the dedicated profile has a stored Riot login session."""
+        return profile_has_auth_session(self.profile_dir)
 
     def snapshot(self, name: str, *, redact: tuple[tuple[int, int, int, int], ...] = ()) -> Path | None:
         """Save a window screenshot with optional reference-coordinate redactions."""
@@ -399,7 +543,16 @@ class NativeChrome:
             user32.PostMessageW(self.hwnd, 0x0010, 0, 0)  # WM_CLOSE
         except Exception:  # noqa: BLE001
             pass
-        time.sleep(1.0)
+        # Give Chrome time to close gracefully so cookies are flushed.
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            try:
+                if not user32.IsWindow(self.hwnd):
+                    break
+            except Exception:  # noqa: BLE001
+                break
+            time.sleep(0.25)
+        time.sleep(0.5)
         try:
             subprocess.run(  # noqa: S603,S607
                 ["taskkill", "/PID", str(self.pid), "/T", "/F"],
