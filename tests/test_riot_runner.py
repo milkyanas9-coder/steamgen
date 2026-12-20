@@ -3421,6 +3421,9 @@ def test_native_click_submit_uses_live_uia_button(tmp_path, monkeypatch):
     rect = (460, 586, 549, 674)
     seen = []
     monkeypatch.setattr(
+        chrome, "dismiss_consent_banner", lambda *, timeout=1.0: False
+    )
+    monkeypatch.setattr(
         chrome,
         "_wait_for_visible_control",
         lambda names, types=None, *, timeout=5.0, poll=0.12: (
@@ -3431,10 +3434,60 @@ def test_native_click_submit_uses_live_uia_button(tmp_path, monkeypatch):
         else None,
     )
     monkeypatch.setattr(
-        chrome, "_click_control_rect", lambda r: seen.append(r) or True
+        chrome,
+        "_click_control_rect",
+        lambda r, *, safe=False: seen.append((r, safe)) or True,
     )
     assert chrome.click_submit(timeout=1.0) is True
-    assert seen == [rect]
+    assert seen == [(rect, True)]
+
+
+def test_native_safe_click_point_avoids_overlapping_consent_link(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot import native_chrome as nc
+
+    chrome = nc.NativeChrome(1, 1, tmp_path / "p", tmp_path / "o")
+    button = (460, 594, 549, 682)
+    privacy_link = (500, 631, 610, 651)
+    monkeypatch.setattr(
+        chrome,
+        "_uia_controls",
+        lambda control_types=None: [
+            (nc.UIA_BUTTON, "sign in", button, None),
+            (nc.UIA_HYPERLINK, "privacy notice", privacy_link, None),
+        ],
+    )
+    px, py = chrome._safe_click_point(button)
+    assert button[0] <= px < button[2]
+    assert button[1] <= py < button[3]
+    assert not (
+        privacy_link[0] <= px < privacy_link[2]
+        and privacy_link[1] <= py < privacy_link[3]
+    )
+
+
+def test_native_dismiss_consent_banner_clicks_close_button(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot import native_chrome as nc
+
+    chrome = nc.NativeChrome(1, 1, tmp_path / "p", tmp_path / "o")
+    close_rect = (978, 626, 1003, 651)
+    clicked = []
+    monkeypatch.setattr(
+        chrome,
+        "_uia_controls",
+        lambda control_types=None: [
+            (nc.UIA_BUTTON, "close this consent banner", close_rect, None)
+        ],
+    )
+    monkeypatch.setattr(
+        chrome, "_click_control_rect", lambda r, **kw: clicked.append(r) or True
+    )
+    monkeypatch.setattr(nc.time, "sleep", lambda _s: None)
+    assert chrome.dismiss_consent_banner(timeout=0.5) is True
+    assert clicked == [close_rect]
 
 
 def test_native_background_re_resolves_render_widget_after_navigation(

@@ -1083,12 +1083,65 @@ class NativeChrome:
                 return None
             time.sleep(max(0.05, min(poll, remaining)))
 
-    def _click_control_rect(self, rect) -> bool:
-        """Click the center of a screen-space control rectangle."""
+    def _safe_click_point(self, rect) -> tuple[int, int]:
+        """Pick a point inside ``rect`` not covered by another control.
+
+        Responsive layouts can place a fixed cookie-consent banner over the
+        bottom of the Sign In button.  Its hyperlink overlaps the button's
+        center, so choose an uncovered point inside the target rectangle.
+        """
+        left, top, right, bottom = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        cx, cy = (left + right) // 2, (top + bottom) // 2
+        candidates = [(cx, cy)]
+        for fy in (0.25, 0.75, 0.15, 0.85):
+            for fx in (0.5, 0.25, 0.75):
+                candidates.append(
+                    (left + int((right - left) * fx), top + int((bottom - top) * fy))
+                )
+        others = []
+        for _ct, _name, orect, _el in self._uia_controls(
+            (UIA_BUTTON, UIA_HYPERLINK, UIA_CHECKBOX, UIA_EDIT)
+        ):
+            if tuple(orect) == (left, top, right, bottom):
+                continue
+            others.append(orect)
+        for px, py in candidates:
+            if not any(
+                o[0] <= px < o[2] and o[1] <= py < o[3] for o in others
+            ):
+                return px, py
+        return cx, cy
+
+    def dismiss_consent_banner(self, *, timeout: float = 1.0) -> bool:
+        """Close Riot's cookie-consent banner if it is visible."""
+        if not (WINDOWS and self.hwnd):
+            return False
+        deadline = time.time() + max(0.0, timeout)
+        while True:
+            for _ct, name, rect, _el in self._uia_controls((UIA_BUTTON,)):
+                if "close this consent banner" in name or (
+                    "close" in name and ("cookie" in name or "consent" in name)
+                ):
+                    ok = self._click_control_rect(rect)
+                    if ok:
+                        time.sleep(0.15)
+                    return ok
+            if self._uia_disabled:
+                return False
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return False
+            time.sleep(max(0.05, min(0.1, remaining)))
+
+    def _click_control_rect(self, rect, *, safe: bool = False) -> bool:
+        """Click the center (or a safe point) of a screen-space control."""
         if not (WINDOWS and rect):
             return False
-        sx = (int(rect[0]) + int(rect[2])) // 2
-        sy = (int(rect[1]) + int(rect[3])) // 2
+        if safe:
+            sx, sy = self._safe_click_point(rect)
+        else:
+            sx = (int(rect[0]) + int(rect[2])) // 2
+            sy = (int(rect[1]) + int(rect[3])) // 2
         if os.environ.get("STEAMGEN_DEBUG") == "1":
             print(
                 f"[debug] click rect={tuple(rect)} screen=({sx},{sy}) "
@@ -1236,11 +1289,11 @@ class NativeChrome:
     def click_submit(self, *, timeout: float = 5.0) -> bool:
         """Submit the Sign In form using the live UIA button.
 
-        UI Automation's Invoke pattern activates the button directly, so a
-        responsive cookie-consent banner overlapping the button on small
-        viewports cannot steal the click.  Falls back to a positioned click
-        when the element does not expose Invoke (or in tests/fakes).
+        Dismisses Riot's cookie-consent banner if present (it can overlap the
+        button on small viewports), then clicks an uncovered point inside the
+        Sign In button rectangle.
         """
+        self.dismiss_consent_banner(timeout=min(1.0, timeout))
         found = self._wait_for_visible_control(
             ("sign in", "signin", "log in"), (UIA_BUTTON,), timeout=timeout
         )
@@ -1248,32 +1301,7 @@ class NativeChrome:
             if self._uia_disabled:
                 return self.click_ref(*COORD_SUBMIT)
             return False
-        element = found[0]
-        if element is not None and self._uia_module is not None:
-            try:
-                pattern = element.GetCurrentPattern(
-                    self._uia_module.UIA_InvokePatternId
-                )
-                invoke = pattern.QueryInterface(
-                    self._uia_module.IUIAutomationInvokePattern
-                )
-                invoke.Invoke()
-                return True
-            except Exception:  # noqa: BLE001
-                pass
-        if os.environ.get("STEAMGEN_DEBUG") == "1":
-            related = [
-                (name, rect)
-                for _ct, name, rect, _el in self._uia_controls(
-                    (UIA_BUTTON, UIA_HYPERLINK)
-                )
-                if any(
-                    key in name
-                    for key in ("sign in", "privacy", "terms", "cookie")
-                )
-            ]
-            print(f"[debug] submit controls={related}", flush=True)
-        return self._click_control_rect(found[1])
+        return self._click_control_rect(found[1], safe=True)
 
     def fill_text_field(self, label: str, text: str) -> bool | None:
         """Set the username/password field atomically via UI Automation.
