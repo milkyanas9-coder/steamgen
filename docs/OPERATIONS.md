@@ -249,7 +249,10 @@ uses its own dedicated persistent profile under
 `%LOCALAPPDATA%\steamgen\riot-profiles-native\<profile-id>` so sessions do not
 collide, with artifacts under `artifacts\runs\riot_gui\<timestamp>\account_NN`.
 `release\README.txt` and `release\credentials.example.txt` document the format
-for the operator.
+for the operator.  Chrome is launched with a lean flag set (extensions, sync,
+translate, component updates, crash reporting and background services
+disabled) and disposable profile caches are pruned after each closed run;
+Riot session cookies and local storage are preserved.
 
 Options: `--native` (plain-Chrome Windows login path), `--background`
 (run `--native` Chrome on an isolated hidden desktop), `--headed`,

@@ -56,6 +56,93 @@ RIOT_HOME_TITLE = "Riot Games"
 SIGNIN_TITLE = "Sign in"
 VERIFICATION_TITLE = "Verification Required"
 
+# Chrome switches that keep the dedicated login browser lean without changing
+# page rendering or the network path Riot/hCaptcha sees.  Avoid headless,
+# CDP/automation, fingerprint, and proxy switches: those change the browser's
+# behaviour and can trigger extra verification.
+LEAN_CHROME_FLAGS = (
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-default-apps",
+    "--disable-extensions",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-sync",
+    "--disable-translate",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-client-side-phishing-detection",
+    "--disable-domain-reliability",
+    "--disable-breakpad",
+    "--disable-crash-reporter",
+    "--no-pings",
+    "--no-service-autorun",
+    "--disable-search-engine-choice-screen",
+    "--disable-features=Translate,MediaRouter,OptimizationHints,"
+    "InterestFeedContentSuggestions,AutofillServerCommunication,"
+    "PasswordLeakDetection,PrivacySandboxSettings4",
+)
+
+BACKGROUND_CHROME_FLAGS = (
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--disable-backgrounding-occluded-windows",
+)
+
+# Disposable Chrome data.  Never include Cookies, Local Storage, IndexedDB,
+# Network, Sessions, Login Data or Preferences here: those carry the Riot
+# session/device trust and the profile's normal settings.
+PROFILE_BLOAT_DIRS = (
+    "Default/Cache",
+    "Default/Code Cache",
+    "Default/GPUCache",
+    "Default/DawnGraphiteCache",
+    "Default/DawnWebGPUCache",
+    "Default/AutofillAiModelCache",
+    "Default/optimization_guide_hint_cache_store",
+    "GPUPersistentCache",
+    "ShaderCache",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "component_crx_cache",
+    "extensions_crx_cache",
+    "optimization_guide_model_store",
+    "OnDeviceHeadSuggestModel",
+    "OptimizationHints",
+    "OptimizationGuideModelsManifest",
+    "Crashpad",
+    "BrowserMetrics",
+)
+
+
+def chrome_launch_flags(*, background: bool = False) -> list[str]:
+    """Return the lean Chrome switches for the dedicated login profile."""
+    flags = ["--start-maximized", *LEAN_CHROME_FLAGS]
+    if background:
+        flags.extend(BACKGROUND_CHROME_FLAGS)
+    return flags
+
+
+def prune_profile_bloat(profile_dir: Path) -> None:
+    """Delete disposable Chrome caches from the dedicated profile.
+
+    Called only after Chrome has been closed.  Cookie/local-storage/session
+    data is deliberately left untouched so the Riot login remains valid.
+    """
+    import shutil  # noqa: PLC0415
+
+    profile_dir = Path(profile_dir)
+    for rel in PROFILE_BLOAT_DIRS:
+        path = profile_dir / rel
+        try:
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            elif path.is_file():
+                path.unlink(missing_ok=True)
+        except OSError:
+            # Cache cleanup is best-effort; never fail a login over it.
+            pass
+
+
 # Cookies Riot's web SSO flow stores in the dedicated profile on a completed
 # sign-in.  Only their names/domains/expiry are inspected, never their values.
 AUTH_COOKIE_NAMES = (
@@ -650,12 +737,7 @@ class NativeChrome:
                 [
                     chrome_path,
                     f"--user-data-dir={profile_dir}",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--start-maximized",
-                    "--disable-background-timer-throttling",
-                    "--disable-renderer-backgrounding",
-                    "--disable-backgrounding-occluded-windows",
+                    *chrome_launch_flags(background=True),
                     url,
                 ]
             )
@@ -733,9 +815,7 @@ class NativeChrome:
             [
                 chrome_path,
                 f"--user-data-dir={profile_dir}",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--start-maximized",
+                *chrome_launch_flags(background=False),
                 url,
             ],
             stdout=subprocess.DEVNULL,
@@ -960,6 +1040,7 @@ class NativeChrome:
             )
         except Exception:  # noqa: BLE001
             pass
+        prune_profile_bloat(self.profile_dir)
         if self.desktop_handle:
             try:
                 time.sleep(0.2)

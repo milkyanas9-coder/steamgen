@@ -3133,6 +3133,57 @@ def test_native_profile_has_auth_session_reads_only_cookie_metadata(
     assert nc.profile_has_auth_session(tmp_path / "missing-profile") is False
 
 
+def test_native_lean_chrome_flags_and_background_variants():
+    from steamgen.riot import native_chrome as nc
+
+    foreground = nc.chrome_launch_flags(background=False)
+    background = nc.chrome_launch_flags(background=True)
+    assert foreground == ["--start-maximized", *nc.LEAN_CHROME_FLAGS]
+    assert background == [
+        "--start-maximized",
+        *nc.LEAN_CHROME_FLAGS,
+        *nc.BACKGROUND_CHROME_FLAGS,
+    ]
+    for flag in (
+        "--no-first-run",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-translate",
+        "--disable-component-update",
+        "--disable-background-networking",
+        "--disable-breakpad",
+        "--disable-crash-reporter",
+    ):
+        assert flag in foreground
+        assert flag in background
+    assert not any("headless" in f or "automation" in f for f in foreground)
+
+
+def test_native_prune_profile_bloat_keeps_session_data(tmp_path):
+    from steamgen.riot import native_chrome as nc
+
+    profile = tmp_path / "profile"
+    for rel in nc.PROFILE_BLOAT_DIRS:
+        target = profile / rel
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "junk.bin").write_bytes(b"x" * 10)
+    keep = [
+        profile / "Default" / "Network" / "Cookies",
+        profile / "Default" / "Local Storage" / "leveldb" / "data.ldb",
+        profile / "Default" / "IndexedDB" / "riot.indexeddb.leveldb" / "data",
+        profile / "Default" / "Preferences",
+        profile / "Local State",
+    ]
+    for path in keep:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"keep")
+    nc.prune_profile_bloat(profile)
+    for rel in nc.PROFILE_BLOAT_DIRS:
+        assert not (profile / rel).exists()
+    for path in keep:
+        assert path.read_bytes() == b"keep"
+
+
 def test_native_background_re_resolves_render_widget_after_navigation(
     tmp_path, monkeypatch
 ):

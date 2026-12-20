@@ -23,6 +23,12 @@ repo. The console prints live stats after every account (Working, 2FA, Bad
 credentials, Other) plus a final summary. Exit code is 0 only when every
 account succeeded.
 
+Chrome runs with a lean flag set (no extensions, sync, translate, component
+updates, crash reporting or background services), and disposable caches
+(Cache, Code Cache, GPU/shader caches, optimization-guide models, Crashpad)
+are pruned from the dedicated profile after each run. Riot session cookies
+and local storage are kept.
+
 You can also skip the picker by passing a file path:
 
   RiotLogin.cmd C:\path\to\accounts.txt
