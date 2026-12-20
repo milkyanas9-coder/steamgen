@@ -1,0 +1,94 @@
+name: Riot login (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: riot-login-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  riot-login:
+    name: Riot login combo (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Create venv and install minimal login dependencies
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install pillow comtypes
+
+      - name: Verify Chrome
+        shell: pwsh
+        run: |
+          $chrome = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+          if (-not (Test-Path $chrome)) {
+            throw "Chrome not found at $chrome"
+          }
+          (Get-Item $chrome).VersionInfo.FileVersion
+
+      - name: Write temporary combo file from secret
+        shell: pwsh
+        env:
+          RIOT_COMBO_TEST: ${{ secrets.RIOT_COMBO_TEST }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RIOT_COMBO_TEST)) {
+            throw "Repository secret RIOT_COMBO_TEST is missing."
+          }
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText(
+            (Join-Path $PWD "artifacts\riot_combo_test.txt"),
+            $env:RIOT_COMBO_TEST,
+            $utf8
+          )
+          Write-Output "Wrote temporary combo file."
+
+      - name: Run RiotLogin.cmd with timing
+        shell: pwsh
+        run: |
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          $lines = [System.Collections.Generic.List[string]]::new()
+          & cmd.exe /c "release\RiotLogin.cmd artifacts\riot_combo_test.txt" 2>&1 | ForEach-Object {
+            $stamped = "[{0,6:N2}s] {1}" -f $sw.Elapsed.TotalSeconds, "$_"
+            Write-Output $stamped
+            $lines.Add($stamped)
+          }
+          $code = $LASTEXITCODE
+          $total = $sw.Elapsed.TotalSeconds
+          $footer = "[{0,6:N2}s] EXIT CODE: {1}" -f $total, $code
+          Write-Output $footer
+          $lines.Add($footer)
+          $lines.Add(("TOTAL_SECONDS={0:N2}" -f $total))
+          $lines | Set-Content -Path artifacts\riot_combo_test_run.log -Encoding utf8
+          Write-Output ("TOTAL_SECONDS={0:N2}" -f $total)
+          exit 0
+
+      - name: Upload sanitized logs and summaries
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: riot-login-combo-${{ github.run_id }}
+          path: |
+            artifacts/riot_combo_test_run.log
+            artifacts/runs/riot_gui/**/summary.json
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Remove temporary credentials file
+        if: always()
+        shell: pwsh
+        run: Remove-Item -Force -ErrorAction SilentlyContinue artifacts\riot_combo_test.txt
