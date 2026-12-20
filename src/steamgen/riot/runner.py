@@ -104,6 +104,7 @@ from steamgen.riot.board import (
     sanitize,
     strip_media,
 )
+from steamgen.riot.browser import configure_profile, resolve_chrome_path
 from steamgen.riot.native_chrome import (
     REDACT_FORM_BOX,
     REDACT_POPUP_BOX,
@@ -2114,11 +2115,23 @@ def run_native_session(
     chrome = None
     leave_open = False
     try:
+        try:
+            chrome_path = resolve_chrome_path()
+            configure_profile(profile_dir)
+        except Exception as exc:  # noqa: BLE001
+            summary.update(
+                {
+                    "error": f"could not prepare the browser: {exc}",
+                    "exit_code": EXIT_ERROR,
+                }
+            )
+            print(summary["error"], flush=True)
+            return EXIT_ERROR
         chrome = NativeChrome.launch(
             profile_dir,
             NATIVE_HOME_URL,
             out_root,
-            chrome_path=CHROME,
+            chrome_path=chrome_path,
             window_timeout=form_timeout,
             background=background,
         )

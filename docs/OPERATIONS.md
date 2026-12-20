@@ -251,7 +251,15 @@ collide, with artifacts under `artifacts\runs\riot_gui\<timestamp>\account_NN`.
 for the operator.  Chrome is launched with a lean flag set (extensions, sync,
 translate, component updates, crash reporting and background services
 disabled) and disposable profile caches are pruned after each closed run;
-Riot session cookies and local storage are preserved.  The launcher caps the
+Riot session cookies and local storage are preserved.  On first launch the
+launcher installs a portable Chrome for Testing runtime under
+`%LOCALAPPDATA%\steamgen\browser\chrome-win64` (later launches reuse it) and
+seeds each dedicated account profile's `Preferences` / `Local State` with the
+same lean settings (password manager, autofill, sync, sign-in, translate and
+metrics disabled) while preserving existing cookies and local storage.  If the
+portable download is unavailable it falls back to installed Google Chrome;
+`STEAMGEN_BROWSER_DIR` and `STEAMGEN_CHROME_PATH` override the runtime folder
+and executable.  The launcher caps the
 post-submit wait at 10 seconds and stops as soon as the Riot session cookie is
 present instead of always sleeping a fixed interval.  Wrong credentials are
 detected as soon as Riot paints its inline error message: Chrome's visible page
@@ -268,7 +276,9 @@ pages when submitting, default 3), `--out <dir>`, `--profile-dir <dir>`
 `--fresh-profile` (ephemeral in-memory browser context; Playwright engine
 only).  Both engines launch the installed system Chrome on a *dedicated
 persistent profile* (never the user's Brave/Chrome profile) so Riot's
-trusted-device cookies survive between runs; treat those profiles like
+trusted-device cookies survive between runs; the native engine uses the
+portable Chrome for Testing runtime with system Chrome as fallback, while the
+Playwright engine uses installed system Chrome.  Treat those profiles like
 credentials and never commit them.
 
 **Why `auth_failure` happened.** The supplied credentials are valid: a manual

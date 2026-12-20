@@ -327,6 +327,14 @@ def main(argv: list[str] | None = None) -> int:
         print(str(exc), flush=True)
         return _finish(1, picked)
 
+    try:
+        from steamgen.riot.browser import prepare_browser  # noqa: PLC0415
+
+        prepare_browser(log=lambda message: print(message, flush=True))
+    except Exception as exc:  # noqa: BLE001
+        print(f"Browser setup failed: {exc}", flush=True)
+        return _finish(1, picked)
+
     print(
         f"Credentials file: {Path(path).name} ({len(accounts)} account(s))",
         flush=True,

@@ -2785,6 +2785,8 @@ def _run_native(tmp_path, monkeypatch, plan, extra_args=()):
     FakeNativeChrome.plan = plan
     FakeNativeChrome.last = None
     monkeypatch.setattr(rr, "NativeChrome", FakeNativeChrome)
+    monkeypatch.setattr(rr, "resolve_chrome_path", lambda **kwargs: rr.CHROME)
+    monkeypatch.setattr(rr, "configure_profile", lambda profile_dir: None)
     monkeypatch.setenv("RIOT_USER", "dummy-user")
     monkeypatch.setenv("RIOT_PASS", "dummy-pass-123")
     out = tmp_path / "out"
@@ -3571,3 +3573,85 @@ def test_parse_args_native_flag_opt_in():
     bg = rr.parse_args(["--native", "--background", "--submit"])
     assert bg.native is True
     assert bg.background is True
+
+
+def test_chrome_window_title_accepts_chrome_for_testing():
+    import steamgen.riot.native_chrome as nc
+
+    assert nc._is_chrome_window_title("Sign in - Google Chrome")
+    assert nc._is_chrome_window_title("Google Chrome")
+    assert nc._is_chrome_window_title("Sign in - Google Chrome for Testing")
+    assert nc._is_chrome_window_title("Google Chrome for Testing")
+    assert not nc._is_chrome_window_title("Notepad")
+    assert not nc._is_chrome_window_title("Sign in - Not Chrome")
+
+
+def test_native_click_submit_scrolls_button_above_consent_banner(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot import native_chrome as nc
+
+    chrome = nc.NativeChrome(1, 1, tmp_path / "p", tmp_path / "o")
+    banner = (0, 546, 1024, 720)
+    initial = (460, 594, 549, 682)
+    scrolled = (460, 373, 549, 461)
+    state = {"rect": initial, "scrolled": 0}
+    clicks = []
+
+    def controls(control_types=None):
+        return [
+            (50032, "cookie consent banner", banner, None),
+            (nc.UIA_BUTTON, "sign in", state["rect"], None),
+        ]
+
+    def scroll(delta):
+        state["scrolled"] += 1
+        assert delta < 0
+        state["rect"] = scrolled
+        return True
+
+    monkeypatch.setattr(chrome, "dismiss_consent_banner", lambda *, timeout=1.0: False)
+    monkeypatch.setattr(chrome, "_uia_controls", controls)
+    monkeypatch.setattr(
+        chrome,
+        "_wait_for_visible_control",
+        lambda names, types=None, *, timeout=5.0, poll=0.12: (
+            (None, initial) if types == (nc.UIA_BUTTON,) else None
+        ),
+    )
+    monkeypatch.setattr(
+        chrome,
+        "_find_visible_control",
+        lambda names, types=None: (None, state["rect"])
+        if types == (nc.UIA_BUTTON,)
+        else None,
+    )
+    monkeypatch.setattr(chrome, "scroll_page", scroll)
+    monkeypatch.setattr(
+        chrome,
+        "_click_control_rect",
+        lambda r, *, safe=False: clicks.append((r, safe)) or True,
+    )
+    monkeypatch.setattr(nc.time, "sleep", lambda _s: None)
+    assert chrome.click_submit(timeout=1.0) is True
+    assert state["scrolled"] == 1
+    assert clicks == [(scrolled, True)]
+
+
+def test_native_safe_click_point_returns_none_when_banner_covers_button(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot import native_chrome as nc
+
+    chrome = nc.NativeChrome(1, 1, tmp_path / "p", tmp_path / "o")
+    banner = (0, 546, 1024, 720)
+    button = (460, 594, 549, 682)
+    monkeypatch.setattr(
+        chrome,
+        "_uia_controls",
+        lambda control_types=None: [
+            (50032, "cookie consent banner", banner, None),
+            (nc.UIA_BUTTON, "sign in", button, None),
+        ],
+    )
+    assert chrome._find_safe_click_point(button) is None

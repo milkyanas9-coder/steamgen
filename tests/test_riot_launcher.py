@@ -194,6 +194,9 @@ def test_main_picker_processes_multiple_accounts(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "make_run_dir", lambda: out_root)
     monkeypatch.setattr(cli, "run_login", fake_run)
     monkeypatch.setattr(cli, "_pause", lambda: None)
+    from steamgen.riot import browser
+
+    monkeypatch.setattr(browser, "prepare_browser", lambda **kw: "chrome.exe")
     buf = io.StringIO()
     old = cli.sys.stdout
     cli.sys.stdout = buf
@@ -269,6 +272,9 @@ def test_main_accepts_credentials_path_without_picker(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "choose_credentials_file", fail_pick)
     monkeypatch.setattr(cli, "make_run_dir", lambda: out)
     monkeypatch.setattr(cli, "run_login", fake_run)
+    from steamgen.riot import browser
+
+    monkeypatch.setattr(browser, "prepare_browser", lambda **kw: "chrome.exe")
     buf = io.StringIO()
     old = cli.sys.stdout
     cli.sys.stdout = buf

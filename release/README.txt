@@ -29,6 +29,16 @@ updates, crash reporting or background services), and disposable caches
 are pruned from the dedicated profile after each run. Riot session cookies
 and local storage are kept.
 
+On first launch the app installs its own portable Chrome for Testing runtime
+into "%LOCALAPPDATA%\steamgen\browser\chrome-win64" (about 160 MB, one-time
+download; later launches reuse it). Before every account it also seeds that
+account's dedicated profile Preferences / Local State with the lean settings
+(password manager and autofill off, sync/sign-in off, translate off, metrics
+off, clean-exit state) while preserving existing cookies and local storage.
+If the download is unavailable, an installed Google Chrome is used as a
+fallback. Set STEAMGEN_BROWSER_DIR to choose another runtime folder or
+STEAMGEN_CHROME_PATH to force a specific chrome.exe.
+
 The launcher caps the post-submit wait at 10 seconds and stops as soon as the
 Riot session cookie appears, instead of always sleeping a fixed interval.
 Wrong credentials are also detected as soon as Riot paints its inline error
@@ -46,8 +56,10 @@ You can also skip the picker by passing a file path:
 
   RiotLogin.cmd C:\path\to\accounts.txt
 
-Requirements: Windows, Google Chrome in its standard install location, and
-the repo's Python environment (.venv) or Python 3.12 on PATH.
+Requirements: Windows, an internet connection for the one-time portable
+Chrome for Testing download (or Google Chrome in its standard install
+location as a fallback), and the repo's Python environment (.venv) or
+Python 3.12 on PATH.
 
 CREDENTIALS FILE FORMAT
 -----------------------

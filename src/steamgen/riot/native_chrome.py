@@ -255,6 +255,7 @@ if WINDOWS:
     _WM_MOUSEMOVE = 0x0200
     _WM_LBUTTONDOWN = 0x0201
     _WM_LBUTTONUP = 0x0202
+    _WM_MOUSEWHEEL = 0x020A
     _WM_CHAR = 0x0102
     _WM_CLOSE = 0x0010
     _MK_LBUTTON = 0x0001
@@ -396,6 +397,19 @@ def profile_has_auth_session(profile_dir: Path) -> bool:
     return False
 
 
+CHROME_WINDOW_TITLE_SUFFIXES = (
+    " - Google Chrome",
+    " - Google Chrome for Testing",
+)
+
+
+def _is_chrome_window_title(title: str) -> bool:
+    """Return True for a top-level Chrome / Chrome for Testing window title."""
+    return title in ("Google Chrome", "Google Chrome for Testing") or title.endswith(
+        CHROME_WINDOW_TITLE_SUFFIXES
+    )
+
+
 def _find_chrome_window(pid: int) -> int | None:
     if not WINDOWS:
         return None
@@ -413,7 +427,7 @@ def _find_chrome_window(pid: int) -> int | None:
         buf = ctypes.create_unicode_buffer(n + 1)
         user32.GetWindowTextW(hwnd, buf, n + 1)
         title = buf.value
-        if not (title.endswith(" - Google Chrome") or title == "Google Chrome"):
+        if not _is_chrome_window_title(title):
             return True
         if not user32.IsWindowVisible(hwnd):
             return True
@@ -560,6 +574,17 @@ def _post_click_message(target: int, x: int, y: int) -> bool:
     time.sleep(0.01)
     ok = user32.PostMessageW(target, _WM_LBUTTONUP, 0, lp) and ok
     time.sleep(0.03)
+    return bool(ok)
+
+
+def _post_wheel_message(target: int, screen_x: int, screen_y: int, delta: int) -> bool:
+    """Post a trusted mouse-wheel event to Chrome's render widget."""
+    if not WINDOWS or not target:
+        return False
+    lp = ((int(screen_y) & 0xFFFF) << 16) | (int(screen_x) & 0xFFFF)
+    wp = (int(delta) & 0xFFFF) << 16
+    ok = user32.PostMessageW(target, _WM_MOUSEWHEEL, wp, lp)
+    time.sleep(0.05)
     return bool(ok)
 
 
@@ -1083,14 +1108,28 @@ class NativeChrome:
                 return None
             time.sleep(max(0.05, min(poll, remaining)))
 
-    def _safe_click_point(self, rect) -> tuple[int, int]:
-        """Pick a point inside ``rect`` not covered by another control.
+    def _consent_banner_rect(self):
+        """Return the cookie-consent banner rectangle, if one is visible."""
+        if not (WINDOWS and self.hwnd):
+            return None
+        for _ct, name, rect, _el in self._uia_controls():
+            if "consent" in name and "banner" in name:
+                return rect
+        return None
+
+    def _find_safe_click_point(self, rect) -> tuple[int, int] | None:
+        """Pick an uncovered point inside ``rect`` and the render viewport.
 
         Responsive layouts can place a fixed cookie-consent banner over the
-        bottom of the Sign In button.  Its hyperlink overlaps the button's
-        center, so choose an uncovered point inside the target rectangle.
+        Sign In button.  Returns ``None`` when the whole target is covered or
+        outside the viewport, so the caller can scroll it into view.
         """
-        left, top, right, bottom = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        left, top, right, bottom = (
+            int(rect[0]),
+            int(rect[1]),
+            int(rect[2]),
+            int(rect[3]),
+        )
         cx, cy = (left + right) // 2, (top + bottom) // 2
         candidates = [(cx, cy)]
         for fy in (0.25, 0.75, 0.15, 0.85):
@@ -1105,12 +1144,68 @@ class NativeChrome:
             if tuple(orect) == (left, top, right, bottom):
                 continue
             others.append(orect)
+        banner = self._consent_banner_rect()
+        if banner is not None and tuple(banner) != (left, top, right, bottom):
+            others.append(banner)
+        viewport = None
+        target = self._render_target()
+        if target:
+            try:
+                rleft, rtop, rw, rh = window_rect(target)
+                if rw > 0 and rh > 0:
+                    viewport = (rleft, rtop, rleft + rw, rtop + rh)
+            except Exception:  # noqa: BLE001
+                viewport = None
         for px, py in candidates:
-            if not any(
-                o[0] <= px < o[2] and o[1] <= py < o[3] for o in others
+            if viewport is not None and not (
+                viewport[0] <= px < viewport[2]
+                and viewport[1] <= py < viewport[3]
             ):
+                continue
+            if not any(o[0] <= px < o[2] and o[1] <= py < o[3] for o in others):
                 return px, py
-        return cx, cy
+        return None
+
+    def _safe_click_point(self, rect) -> tuple[int, int]:
+        """Pick a point inside ``rect`` not covered by another control."""
+        point = self._find_safe_click_point(rect)
+        if point is not None:
+            return point
+        left, top, right, bottom = (
+            int(rect[0]),
+            int(rect[1]),
+            int(rect[2]),
+            int(rect[3]),
+        )
+        return (left + right) // 2, (top + bottom) // 2
+
+    def scroll_page(self, delta: int) -> bool:
+        """Scroll the page by ``delta`` wheel units (negative scrolls down)."""
+        if not (WINDOWS and self.hwnd):
+            return False
+        target = self._render_target()
+        if not target:
+            return False
+        try:
+            rleft, rtop, rw, rh = window_rect(target)
+        except Exception:  # noqa: BLE001
+            return False
+        if rw <= 0 or rh <= 0:
+            return False
+        sx = rleft + rw // 2
+        sy = rtop + rh // 2
+        if self.background:
+            ok = _post_wheel_message(target, sx, sy, delta)
+            time.sleep(0.15)
+            return bool(ok and user32.IsWindow(self.hwnd))
+        if not is_foreground(self.hwnd):
+            if not ensure_foreground(self.hwnd):
+                return False
+        user32.SetCursorPos(int(sx), int(sy))
+        time.sleep(0.02)
+        user32.mouse_event(0x0800, 0, 0, int(delta) & 0xFFFFFFFF, 0)
+        time.sleep(0.15)
+        return is_foreground(self.hwnd)
 
     def dismiss_consent_banner(self, *, timeout: float = 1.0) -> bool:
         """Close Riot's cookie-consent banner if it is visible."""
@@ -1320,7 +1415,30 @@ class NativeChrome:
             if self._uia_disabled:
                 return self.click_ref(*COORD_SUBMIT)
             return False
-        return self._click_control_rect(found[1], safe=True)
+        rect = found[1]
+        if self._find_safe_click_point(rect) is None:
+            # The consent banner has no close control on some layouts and
+            # covers the Sign In button at the bottom of small viewports.
+            # Scroll the page down so the button clears the fixed banner.
+            for _ in range(3):
+                if not self.scroll_page(-360):
+                    break
+                time.sleep(0.25)
+                updated = self._find_visible_control(
+                    ("sign in", "signin", "log in"), (UIA_BUTTON,)
+                )
+                if updated is None:
+                    break
+                rect = updated[1]
+                if self._find_safe_click_point(rect) is not None:
+                    break
+            if os.environ.get("STEAMGEN_DEBUG") == "1":
+                print(
+                    f"[debug] scrolled_submit_rect={tuple(rect)} "
+                    f"banner={self._consent_banner_rect()}",
+                    flush=True,
+                )
+        return self._click_control_rect(rect, safe=True)
 
     def fill_text_field(self, label: str, text: str) -> bool | None:
         """Set the username/password field atomically via UI Automation.
