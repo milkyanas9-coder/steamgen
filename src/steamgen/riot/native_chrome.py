@@ -1234,7 +1234,13 @@ class NativeChrome:
         return self._click_control_rect(found[1])
 
     def click_submit(self, *, timeout: float = 5.0) -> bool:
-        """Click the Sign In button using its live UIA rectangle."""
+        """Submit the Sign In form using the live UIA button.
+
+        UI Automation's Invoke pattern activates the button directly, so a
+        responsive cookie-consent banner overlapping the button on small
+        viewports cannot steal the click.  Falls back to a positioned click
+        when the element does not expose Invoke (or in tests/fakes).
+        """
         found = self._wait_for_visible_control(
             ("sign in", "signin", "log in"), (UIA_BUTTON,), timeout=timeout
         )
@@ -1242,6 +1248,19 @@ class NativeChrome:
             if self._uia_disabled:
                 return self.click_ref(*COORD_SUBMIT)
             return False
+        element = found[0]
+        if element is not None and self._uia_module is not None:
+            try:
+                pattern = element.GetCurrentPattern(
+                    self._uia_module.UIA_InvokePatternId
+                )
+                invoke = pattern.QueryInterface(
+                    self._uia_module.IUIAutomationInvokePattern
+                )
+                invoke.Invoke()
+                return True
+            except Exception:  # noqa: BLE001
+                pass
         if os.environ.get("STEAMGEN_DEBUG") == "1":
             related = [
                 (name, rect)
