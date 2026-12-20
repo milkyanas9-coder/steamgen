@@ -1398,16 +1398,38 @@ class NativeChrome:
             return False
         return self._click_control_rect(found[1])
 
+    def submit_button_enabled(self) -> bool | None:
+        """Return True when the Sign In button is present and enabled.
+
+        Riot's sign-in page renders the form before its client-side app has
+        finished hydrating.  Filling too early leaves the submit button
+        disabled (and the values may be reset), so the runner waits for this
+        to become True before submitting.  Returns ``None`` when UIA is
+        unavailable.
+        """
+        if not (WINDOWS and self.hwnd):
+            return None
+        found = self._find_visible_control(
+            ("sign in", "signin", "log in"), (UIA_BUTTON,)
+        )
+        if found is None:
+            return None
+        element = found[0]
+        if element is None:
+            return None
+        try:
+            return bool(element.CurrentIsEnabled)
+        except Exception:  # noqa: BLE001
+            return None
+
     def click_submit(self, *, timeout: float = 5.0) -> bool:
         """Submit the Sign In form using the live UIA button.
 
-        Dismisses Riot's cookie-consent banner if present (it can overlap the
-        button on small viewports), then clicks an uncovered point inside the
-        Sign In button rectangle.
+        Prefers UI Automation's Invoke pattern when the button is enabled so
+        a responsive cookie-consent banner cannot steal the click.  Falls
+        back to dismissing the banner and clicking an uncovered point inside
+        the Sign In button rectangle.
         """
-        dismissed = self.dismiss_consent_banner(timeout=min(1.0, timeout))
-        if os.environ.get("STEAMGEN_DEBUG") == "1":
-            print(f"[debug] dismissed_consent={dismissed}", flush=True)
         found = self._wait_for_visible_control(
             ("sign in", "signin", "log in"), (UIA_BUTTON,), timeout=timeout
         )
@@ -1415,7 +1437,29 @@ class NativeChrome:
             if self._uia_disabled:
                 return self.click_ref(*COORD_SUBMIT)
             return False
-        rect = found[1]
+        element, rect = found
+        if element is not None and self._uia_module is not None:
+            try:
+                enabled = bool(element.CurrentIsEnabled)
+            except Exception:  # noqa: BLE001
+                enabled = False
+            if os.environ.get("STEAMGEN_DEBUG") == "1":
+                print(f"[debug] submit_enabled={enabled}", flush=True)
+            if enabled:
+                try:
+                    pattern = element.GetCurrentPattern(
+                        self._uia_module.UIA_InvokePatternId
+                    )
+                    invoke = pattern.QueryInterface(
+                        self._uia_module.IUIAutomationInvokePattern
+                    )
+                    invoke.Invoke()
+                    return True
+                except Exception:  # noqa: BLE001
+                    pass
+        dismissed = self.dismiss_consent_banner(timeout=min(1.0, timeout))
+        if os.environ.get("STEAMGEN_DEBUG") == "1":
+            print(f"[debug] dismissed_consent={dismissed}", flush=True)
         if self._find_safe_click_point(rect) is None:
             # The consent banner has no close control on some layouts and
             # covers the Sign In button at the bottom of small viewports.

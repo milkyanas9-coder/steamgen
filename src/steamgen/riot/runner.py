@@ -2271,37 +2271,71 @@ def run_native_session(
         chrome.warm_uia()
         _native_snapshot(chrome, "native_ready.png", redact)
 
-        for label, value in (
-            ("username", user),
-            ("password", password),
-        ):
-            if not chrome.click_field(label, timeout=min(5.0, form_timeout)):
-                summary.update(
-                    {
-                        "error": (
-                            f"could not click the {label} field safely; "
-                            "aborted before submit"
-                        ),
-                        "exit_code": EXIT_ERROR,
-                    }
-                )
-                print(summary["error"], flush=True)
-                return EXIT_ERROR
-            filled = chrome.fill_text_field(label, value)
-            if filled is False or (
-                filled is None and not chrome.type_text(value)
+        # Riot's sign-in page can expose the form controls before its
+        # client-side app finishes hydrating.  Filling too early leaves the
+        # submit button disabled (and hydration can reset the fields), so
+        # fill until the button reports enabled; nothing is submitted here.
+        fill_deadline = time.time() + min(form_timeout, 10.0)
+        while True:
+            for label, value in (
+                ("username", user),
+                ("password", password),
             ):
+                if not chrome.click_field(label, timeout=min(5.0, form_timeout)):
+                    summary.update(
+                        {
+                            "error": (
+                                f"could not click the {label} field safely; "
+                                "aborted before submit"
+                            ),
+                            "exit_code": EXIT_ERROR,
+                        }
+                    )
+                    print(summary["error"], flush=True)
+                    return EXIT_ERROR
+                filled = chrome.fill_text_field(label, value)
+                if filled is False or (
+                    filled is None and not chrome.type_text(value)
+                ):
+                    summary.update(
+                        {
+                            "error": (
+                                f"could not fill the {label} field safely; "
+                                "aborted before submit"
+                            ),
+                            "exit_code": EXIT_ERROR,
+                        }
+                    )
+                    print(summary["error"], flush=True)
+                    return EXIT_ERROR
+            checker = getattr(chrome, "submit_button_enabled", None)
+            enabled = None
+            if callable(checker):
+                try:
+                    enabled = checker()
+                except Exception:  # noqa: BLE001
+                    enabled = None
+            if os.environ.get("STEAMGEN_DEBUG") == "1":
+                print(
+                    f"[debug] form_ready enabled={enabled} "
+                    f"title={chrome.title()!r}",
+                    flush=True,
+                )
+            if enabled is not False:
+                break
+            if time.time() >= fill_deadline:
                 summary.update(
                     {
                         "error": (
-                            f"could not fill the {label} field safely; "
-                            "aborted before submit"
+                            "sign-in form did not become ready; aborted "
+                            "before submit"
                         ),
                         "exit_code": EXIT_ERROR,
                     }
                 )
                 print(summary["error"], flush=True)
                 return EXIT_ERROR
+            time.sleep(0.15)
         if not chrome.click_remember(timeout=min(5.0, form_timeout)):
             summary.update(
                 {
