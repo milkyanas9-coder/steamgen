@@ -2136,6 +2136,15 @@ def run_native_session(
             background=background,
         )
         if not chrome.wait_for_title(RIOT_HOME_TITLE, timeout=form_timeout):
+            if os.environ.get("STEAMGEN_DEBUG") == "1":
+                try:
+                    print(
+                        f"[debug] home_timeout title={chrome.title()!r} "
+                        f"texts={chrome.page_texts()[:8]!r}",
+                        flush=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[debug] home_timeout debug failed: {exc}", flush=True)
             _native_snapshot(chrome, "native_loaded.png", redact)
             summary.update(
                 {
