@@ -408,6 +408,50 @@ HOME_ANIMAL_CLASSES = (
 # when the multi-class head calls them animals.
 HOME_PET_CLASSES = ("cat", "dog", "parrot", "rabbit", "turtle")
 
+# Wild animals are never the "item or pet commonly found at home" target.
+# Zero-shot CLIP wild-animal similarity vetoes those stickers even when the
+# multi-class head mistakes a big cat for a pet (or a household lamp with a
+# cartoon face for an animal).  The comparison is relative to the best
+# home/pet label similarity because absolute CLIP scores vary per board.
+HOME_WILD_LABELS = (
+    "tiger",
+    "lion",
+    "leopard",
+    "cheetah",
+    "elephant",
+    "giraffe",
+    "zebra",
+    "hippopotamus",
+    "rhinoceros",
+    "monkey",
+    "gorilla",
+    "bear",
+    "wolf",
+    "fox",
+    "deer",
+    "kangaroo",
+    "panda",
+    "koala",
+    "penguin",
+    "crocodile",
+    "alligator",
+    "snake",
+    "shark",
+    "dolphin",
+    "whale",
+    "octopus",
+    "owl",
+    "eagle",
+    "flamingo",
+    "peacock",
+    "camel",
+    "moose",
+    "raccoon",
+    "squirrel",
+    "wild animal",
+)
+HOME_WILD_MARGIN = 0.02
+
 HOME_MIN_AREA = 5000
 HOME_ANIMAL_MAX_LOGIT = 1.2
 HOME_PET_MARGIN = 0.35
@@ -1335,6 +1379,11 @@ def _score_proposals(
     pair_score = _pair_scores(feats, prompt) if category is None else None
     home_ctx = _home_context_scores(feats) if category == "home" else None
     home_iron = _home_iron_similarities(feats) if category == "home" else None
+    wild_sim = (
+        (feats @ _label_embeddings(HOME_WILD_LABELS).T).max(dim=1).values
+        if category == "home"
+        else None
+    )
 
     if category == "sports":
         pos_emb = _label_embeddings(SPORTS_LABELS)
@@ -1404,8 +1453,19 @@ def _score_proposals(
                 boundary_mag >= HOME_MIN_BOUNDARY
                 or (white_frac >= HOME_MIN_WHITE and boundary_mag >= 35.0)
             )
+            wild = bool(
+                wild_sim is not None
+                and float(wild_sim[i])
+                >= float(home_ctx["home_sim"][i]) + HOME_WILD_MARGIN
+            )
+            if wild_sim is not None:
+                item["wild_sim"] = float(wild_sim[i])
+            item["is_wild"] = wild
+            item["home_sticker_ok"] = bool(sticker_edge and not wild)
             item["home_allowed"] = (
-                (bool(allowed[i]) if allowed is not None else True) and sticker_edge
+                (bool(allowed[i]) if allowed is not None else True)
+                and sticker_edge
+                and not wild
             )
         if proto is not None:
             proto_vals, proto_idx, proto_names, proto_kinds, proto_origins = proto
@@ -1654,6 +1714,17 @@ def _select_home(scored: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for p in scored
         if p.get("home_allowed", True) and int(p.get("area", 0)) >= HOME_MIN_AREA
     ]
+    if not eligible:
+        # The multi-class head sometimes vetoes a household item with a
+        # cartoon face/limbs (or a pet) while passing a big-cat sticker as a
+        # pet.  The wild-animal label veto plus the sticker-edge check is a
+        # safer fallback than tiny background fragments.
+        eligible = [
+            p
+            for p in scored
+            if p.get("home_sticker_ok", p.get("home_allowed", True))
+            and int(p.get("area", 0)) >= HOME_MIN_AREA
+        ]
     if not eligible:
         # Every proposal was vetoed, so the head is unreliable on this board;
         # the sticker-size prior is stronger than a tiny lucky fragment.

@@ -18,9 +18,11 @@ import steamgen.riot.solvers as riot_solvers
 from steamgen.riot.board import (
     FAMILY_ANIMAL,
     FAMILY_ELECTRICITY,
+    FAMILY_IDENTIFY_GRID,
     FAMILY_ODD_ROW,
     FAMILY_SHAPE_DRAG,
     FAMILY_SIZE_GRID,
+    FAMILY_TOWERS,
     FAMILY_UNSUPPORTED,
     board_advanced,
     build_plan,
@@ -194,6 +196,17 @@ def electricity_board(
 ) -> dict:
     board = animal_board(png=png, page_of=page_of, pages=pages)
     board["prompt"] = "Select the item that uses electricity to work"
+    return board
+
+
+def towers_board(
+    png: str = "data:image/png;base64,cGFnZTE=",
+    page_of: int = 1,
+    pages: int = 2,
+    prompt: str = "Click on the TWO shortest towers",
+) -> dict:
+    board = animal_board(png=png, page_of=page_of, pages=pages)
+    board["prompt"] = prompt
     return board
 
 
@@ -379,6 +392,15 @@ def test_classify_size_grid_smaller_prompt():
     assert classification["direction"] == "smaller"
 
 
+def test_classify_identify_grid_family():
+    classification = classify_board(
+        grid_board("Identify everything that you can see in the example image")
+    )
+    assert classification["family"] == FAMILY_IDENTIFY_GRID
+    assert classification["supported"] is True
+    assert classification["reason"].startswith("9 challenge tiles with a header example")
+
+
 def test_classify_animal_canvas_family_and_pages():
     classification = classify_board(animal_board())
     assert classification["family"] == FAMILY_ANIMAL
@@ -392,6 +414,30 @@ def test_classify_electricity_canvas_family_and_pages():
     assert classification["supported"] is True
     assert (classification["page"], classification["pages"]) == (1, 2)
     assert classification["prompt"] == "Select the item that uses electricity to work"
+
+
+def test_classify_towers_canvas_family_and_pages():
+    classification = classify_board(towers_board())
+    assert classification["family"] == FAMILY_TOWERS
+    assert classification["supported"] is True
+    assert (classification["page"], classification["pages"]) == (1, 2)
+    assert classification["prompt"] == "Click on the TWO shortest towers"
+
+
+def test_classify_home_sticker_canvas_as_icons_family():
+    board = animal_board()
+    board["prompt"] = "Select the item or pet commonly found at home"
+    classification = classify_board(board)
+    assert classification["family"] == FAMILY_ELECTRICITY
+    assert classification["supported"] is True
+    assert (classification["page"], classification["pages"]) == (1, 2)
+    assert classification["reason"] == "single large canvas household item/pet sticker scene"
+
+
+def test_classify_tallest_tower_prompt():
+    classification = classify_board(towers_board(prompt="Click on the tallest tower"))
+    assert classification["family"] == FAMILY_TOWERS
+    assert classification["supported"] is True
 
 
 def test_classify_unsupported_grid_prompt():
@@ -715,6 +761,27 @@ def test_submit_grid_clicks_tiles_and_verify_once(tmp_path):
     assert plan["button"]["clicked"] is not None
 
 
+def test_submit_identify_grid_clicks_tiles_and_verify_once(tmp_path):
+    page = FakePage(token_after=4)
+    board = grid_board("Identify everything that you can see in the example image")
+    frame = FakeFrame(page, board, button_provider=skip_then("Verify"))
+
+    def analyzer(board, out_dir):
+        return {"family": FAMILY_IDENTIFY_GRID, "selected": [1, 6, 8], "detail": {}}
+
+    result = run_challenge(
+        page, frame, tmp_path, submit=True, analyzers={FAMILY_IDENTIFY_GRID: analyzer}
+    )
+
+    assert result["exit_code"] == EXIT_OK
+    assert result["family"] == FAMILY_IDENTIFY_GRID
+    assert result["token"] is True
+    assert result["passed"] is True
+    assert len(page.mouse_downs()) == 4  # 3 tiles + exactly one Verify
+    assert [click["index"] for click in result["clicks"]] == [1, 6, 8]
+    assert result["pages"][0]["button"] == "Verify"
+
+
 def test_submit_canvas_two_pages_solves_twice(tmp_path):
     page = FakePage(token_after=4)
     boards = [animal_board(png="data:image/png;base64,cGFnZTE="), animal_board(png="data:image/png;base64,cGFnZTI=")]
@@ -825,6 +892,83 @@ def test_submit_electricity_two_pages_solves_twice(tmp_path):
 def test_default_analyzers_register_electricity_family():
     assert FAMILY_ELECTRICITY in DEFAULT_ANALYZERS
     assert callable(DEFAULT_ANALYZERS[FAMILY_ELECTRICITY])
+
+
+def test_capture_only_towers_plan_maps_two_points(tmp_path):
+    page = FakePage()
+    frame = FakeFrame(page, towers_board(), button_provider=skip_only)
+
+    points = [[292.0, 565.0], [557.0, 612.0]]
+
+    def analyzer(board, out_dir):
+        return {"family": FAMILY_TOWERS, "points": points, "detail": {"points": points}}
+
+    result = run_challenge(
+        page, frame, tmp_path, submit=False, analyzers={FAMILY_TOWERS: analyzer}
+    )
+
+    assert result["exit_code"] == EXIT_OK
+    assert result["family"] == FAMILY_TOWERS
+    assert not any(event[0] in ("down", "up") for event in page.events)
+    plan = json.loads((tmp_path / "plan.json").read_text(encoding="utf8"))
+    assert plan["solver"] == "towers"
+    assert plan["pages"] == 2
+    assert plan["targets"] == points
+    assert [action["kind"] for action in plan["actions"]] == ["canvas", "canvas"]
+    # iframe(100,50) + canvas(10,10) + (292/1000*500, 565/940*470)
+    assert plan["actions"][0]["page"] == [256.0, 342.5]
+    assert any("2 pages" in note for note in plan["notes"])
+
+
+def test_submit_towers_two_pages_solves_twice(tmp_path):
+    page = FakePage(token_after=6)
+    boards = [
+        towers_board(png="data:image/png;base64,cGFnZTE=", page_of=1, pages=2),
+        towers_board(png="data:image/png;base64,cGFnZTI=", page_of=2, pages=2),
+    ]
+    frame = FakeFrame(
+        page,
+        boards,
+        button_provider=lambda f: [button_item("Skip")]
+        if page.ups == 0
+        else [button_item("Next" if page.ups == 2 else "Verify")],
+    )
+    analysed: list[str] = []
+
+    def analyzer(board, out_dir):
+        analysed.append(board["canvas"]["png"])
+        points = (
+            [[292.0, 565.0], [557.0, 612.0]]
+            if len(analysed) == 1
+            else [[200.0, 400.0], [700.0, 500.0]]
+        )
+        return {"family": FAMILY_TOWERS, "points": points, "detail": {"points": points}}
+
+    result = run_challenge(
+        page,
+        frame,
+        tmp_path,
+        submit=True,
+        analyzers={FAMILY_TOWERS: analyzer},
+        max_pages=2,
+    )
+
+    assert result["exit_code"] == EXIT_OK
+    assert len(analysed) == 2
+    assert analysed[0] != analysed[1]
+    assert [page_info["button"] for page_info in result["pages"]] == ["Next", "Verify"]
+    assert len(page.mouse_downs()) == 6  # (2 points + Next) + (2 points + Verify)
+    assert result["pages"][0]["points"] == [[292.0, 565.0], [557.0, 612.0]]
+    assert result["pages"][1]["points"] == [[200.0, 400.0], [700.0, 500.0]]
+    assert result["family"] == FAMILY_TOWERS
+    assert result["solver"] == "towers"
+    assert result["token"] is True
+    assert result["passed"] is True
+
+
+def test_default_analyzers_register_towers_family():
+    assert FAMILY_TOWERS in DEFAULT_ANALYZERS
+    assert callable(DEFAULT_ANALYZERS[FAMILY_TOWERS])
 
 
 # ---------------------------------------------------------------------------

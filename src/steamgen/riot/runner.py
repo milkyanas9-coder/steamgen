@@ -12,6 +12,14 @@ Supported boards
 ----------------
 ``size_grid``    prompt ``Click all items bigger/smaller than the reference
                  object``; 3x3 ``.task`` tiles + header reference ``.image``.
+``identify_grid`` prompt ``Identify everything that you can see in the example
+                 image``; 3x3 ``.task`` tiles + header example image.
+``electricity``  prompt ``Select the item that uses electricity to work`` or
+                 household prompts (``Select the item or pet commonly found
+                 at home``); one 500x470 CSS (1000x940 backing) canvas, often
+                 two pages.
+``towers``       prompt ``Click on the TWO shortest towers`` (or tallest); one
+                 500x470 CSS (1000x940 backing) canvas, often two pages.
 ``animal_scene`` prompt ``Click the animal with paws``; one 500x470 CSS
                  (1000x940 backing) canvas, often two pages.
 ``shape_drag``   prompt ``Move the <object> into the empty slot matching its
@@ -63,9 +71,11 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse
 from steamgen.riot.board import (
     FAMILY_ANIMAL,
     FAMILY_ELECTRICITY,
+    FAMILY_IDENTIFY_GRID,
     FAMILY_ODD_ROW,
     FAMILY_SHAPE_DRAG,
     FAMILY_SIZE_GRID,
+    FAMILY_TOWERS,
     FAMILY_UNSUPPORTED,
     DEFAULT_CANVAS_SIZE,
     board_advanced,
@@ -1572,6 +1582,7 @@ def run_challenge(
     if classification["family"] in (
         FAMILY_ANIMAL,
         FAMILY_ELECTRICITY,
+        FAMILY_TOWERS,
         FAMILY_SHAPE_DRAG,
         FAMILY_ODD_ROW,
     ):
@@ -1597,7 +1608,7 @@ def run_challenge(
 
     # ---- submit path -----------------------------------------------------
     try:
-        if classification["family"] == FAMILY_SIZE_GRID:
+        if classification["family"] in (FAMILY_SIZE_GRID, FAMILY_IDENTIFY_GRID):
             clicks = click_grid_tiles(page, frame, plan["targets"])
             result["clicks"] = clicks
             button = wait_primary_button(page, frame)
@@ -1767,7 +1778,7 @@ def run_challenge(
                     [float(p[0]), float(p[1])] for p in next_plan.get("targets") or ()
                 ]
 
-        else:  # animal scene or electricity icons or shape drag (multi-page canvases)
+        else:  # animal scene, electricity icons, towers or shape drag (canvas pages)
             pages = max(1, min(int(plan.get("pages") or 1), int(max_pages or 1)))
             current = board
             pending_board: dict | None = None

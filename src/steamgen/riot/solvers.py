@@ -16,9 +16,11 @@ from typing import Any, Callable
 from steamgen.riot.board import (
     FAMILY_ANIMAL,
     FAMILY_ELECTRICITY,
+    FAMILY_IDENTIFY_GRID,
     FAMILY_ODD_ROW,
     FAMILY_SHAPE_DRAG,
     FAMILY_SIZE_GRID,
+    FAMILY_TOWERS,
     TASK_COUNT,
     extract_grid_urls,
 )
@@ -46,6 +48,16 @@ def _import_size_grid():
     except Exception as exc:  # noqa: BLE001 - any import failure disables the family
         raise SolverUnavailable(f"size_grid solver unavailable: {exc!r}") from exc
     return analyze_size_grid, solve_size_grid
+
+
+def _import_identify_grid():
+    try:
+        from steamgen.solvers.identify_grid import (  # noqa: PLC0415
+            analyze_identify_grid,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise SolverUnavailable(f"identify_grid solver unavailable: {exc!r}") from exc
+    return analyze_identify_grid
 
 
 def _import_animal():
@@ -87,6 +99,16 @@ def _import_electricity():
     except Exception as exc:  # noqa: BLE001 - any import failure disables the family
         raise SolverUnavailable(f"electricity solver unavailable: {exc!r}") from exc
     return analyze_icons
+
+
+def _import_towers():
+    try:
+        from steamgen.solvers.towers import (  # noqa: PLC0415
+            analyze_towers,
+        )
+    except Exception as exc:  # noqa: BLE001 - any import failure disables the family
+        raise SolverUnavailable(f"towers solver unavailable: {exc!r}") from exc
+    return analyze_towers
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +223,58 @@ def analyze_grid_board(board: dict, out_dir: str | Path | None = None) -> dict:
 
     return {
         "family": FAMILY_SIZE_GRID,
+        "selected": ordered,
+        "detail": detail if isinstance(detail, dict) else {"result": detail},
+        "urls": {"reference": urls["reference"], "tiles": urls["tiles"]},
+    }
+
+
+def analyze_identify_board(
+    board: dict, out_dir: str | Path | None = None
+) -> dict:
+    """Extract the 9 tiles + example image, run the identify-grid solver.
+
+    Returns ``{family, selected, detail, urls}`` with 0-based tile indices in
+    ascending order.  Raises :class:`SolverUnavailable` when the media or the
+    solver is missing.
+    """
+    board = board or {}
+    analyze_identify_grid = _import_identify_grid()
+
+    urls = extract_grid_urls(board)
+    if not urls["complete"]:
+        raise SolverUnavailable(
+            "identify_grid board: could not extract the example and 9 tile images"
+        )
+
+    reference = fetch_bgr(urls["reference"])
+    tiles = [fetch_bgr(url) for url in urls["tiles"]]
+    if reference is None or any(tile is None for tile in tiles):
+        missing = [i for i, tile in enumerate(tiles) if tile is None]
+        raise SolverUnavailable(
+            "identify_grid board: image download failed "
+            f"(reference={reference is None}, tiles={missing})"
+        )
+
+    try:
+        detail = analyze_identify_grid(reference, tiles)
+    except Exception as exc:  # noqa: BLE001 - solver crash disables the family
+        raise SolverUnavailable(f"identify_grid analyze failed: {exc!r}") from exc
+
+    selected = detail.get("selected") if isinstance(detail, dict) else None
+    ordered: list[int] = []
+    seen: set[int] = set()
+    for raw in selected or ():
+        try:
+            index = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= index < TASK_COUNT and index not in seen:
+            seen.add(index)
+            ordered.append(index)
+
+    return {
+        "family": FAMILY_IDENTIFY_GRID,
         "selected": ordered,
         "detail": detail if isinstance(detail, dict) else {"result": detail},
         "urls": {"reference": urls["reference"], "tiles": urls["tiles"]},
@@ -381,9 +455,51 @@ def analyze_electricity_board(
     }
 
 
+def analyze_towers_board(board: dict, out_dir: str | Path | None = None) -> dict:
+    """Snapshot the challenge canvas, run the tower-height solver.
+
+    Returns ``{family, points, detail}`` with canvas-backing (1000x940) click
+    points, one per selected tower stack.
+    """
+    board = board or {}
+    prompt = str(board.get("prompt") or "")
+    canvas = board.get("canvas") or {}
+    analyze_towers = _import_towers()
+    image = decode_data_uri(canvas.get("png"))
+    if image is None:
+        raise SolverUnavailable("towers board: canvas snapshot missing")
+
+    debug_path = str(Path(out_dir) / "towers_debug.png") if out_dir else None
+    try:
+        if debug_path and _accepts(analyze_towers, "debug_path"):
+            detail = analyze_towers(image, prompt, debug_path=debug_path)
+        else:
+            detail = analyze_towers(image, prompt)
+    except Exception as exc:  # noqa: BLE001 - solver crash disables the family
+        raise SolverUnavailable(f"towers analyze failed: {exc!r}") from exc
+
+    if not isinstance(detail, dict):
+        raise SolverUnavailable("towers analyze returned no result")
+
+    points: list[list[float]] = []
+    for point in detail.get("points") or ():
+        try:
+            points.append([float(point[0]), float(point[1])])
+        except (TypeError, IndexError, KeyError, ValueError):
+            continue
+
+    return {
+        "family": FAMILY_TOWERS,
+        "points": points,
+        "detail": dict(detail),
+    }
+
+
 DEFAULT_ANALYZERS: dict[str, Callable[..., dict]] = {
     FAMILY_SIZE_GRID: analyze_grid_board,
+    FAMILY_IDENTIFY_GRID: analyze_identify_board,
     FAMILY_ELECTRICITY: analyze_electricity_board,
+    FAMILY_TOWERS: analyze_towers_board,
     FAMILY_ANIMAL: analyze_animal_board,
     FAMILY_SHAPE_DRAG: analyze_shape_drag_board,
     FAMILY_ODD_ROW: analyze_odd_row_board,

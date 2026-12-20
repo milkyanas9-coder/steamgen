@@ -5,13 +5,18 @@ without Playwright.  The functions operate on the plain dicts produced by
 ``runner.read_board()`` (the live DOM dump) or on the older ``dom.json`` shape
 saved by ``scripts/live/riot_probe.py``.
 
-Five challenge families are supported:
+Seven challenge families are supported:
 
 * ``size_grid``  - prompt ``Click all items bigger/smaller than the reference
   object``, a 3x3 grid of ``.task`` tiles plus a header reference ``.image``.
+* ``identify_grid`` - prompt ``Identify everything that you can see in the
+  example image``, a 3x3 grid of ``.task`` tiles plus a header reference image.
 * ``electricity`` - prompt ``Select the item that uses electricity to work``
-  and variants, a single 500x470 CSS (1000x940 backing) canvas with kawaii
+  and variants, or household prompts (``Select the item or pet commonly found
+  at home``), a single 500x470 CSS (1000x940 backing) canvas with kawaii
   sticker icons, often 2 pages.
+* ``towers`` - prompt ``Click on the TWO shortest towers`` (or tallest), a
+  single 500x470 CSS (1000x940 backing) canvas with block towers, often 2 pages.
 * ``animal_scene`` - prompt ``Click the animal with paws``, a single 500x470 CSS
   (1000x940 backing) ``<canvas>`` area-select scene, often 2 pages.
 * ``shape_drag`` - prompt ``Move the <object> into the empty slot matching its
@@ -32,7 +37,9 @@ import re
 from typing import Any, Iterable
 
 FAMILY_SIZE_GRID = "size_grid"
+FAMILY_IDENTIFY_GRID = "identify_grid"
 FAMILY_ELECTRICITY = "electricity"
+FAMILY_TOWERS = "towers"
 FAMILY_ANIMAL = "animal_scene"
 FAMILY_SHAPE_DRAG = "shape_drag"
 FAMILY_ODD_ROW = "odd_row"
@@ -40,7 +47,9 @@ FAMILY_UNSUPPORTED = "unsupported"
 
 SUPPORTED_FAMILIES = (
     FAMILY_SIZE_GRID,
+    FAMILY_IDENTIFY_GRID,
     FAMILY_ELECTRICITY,
+    FAMILY_TOWERS,
     FAMILY_ANIMAL,
     FAMILY_SHAPE_DRAG,
     FAMILY_ODD_ROW,
@@ -62,6 +71,27 @@ _ODD_ROW_RE = re.compile(r"\bdifferent\b[^.]{0,60}\brow\b", re.IGNORECASE)
 # phrasing hCaptcha serves on the kawaii sticker-icon canvas boards.
 _ELECTRICITY_RE = re.compile(
     r"\b(?:electricity|electric|electrical|battery)\b", re.IGNORECASE
+)
+# Household item/pet sticker prompts ("Select the item or pet commonly found
+# at home", "Click the item or pet you'd usually see at home").  They use the
+# same large sticker-icon canvas and the icons solver's home branch.
+_HOME_ICONS_RE = re.compile(
+    r"\b(?:item|pet|object)\b[^.]{0,100}\b(?:home|house|household|kitchen|"
+    r"living\s+room|bedroom|bathroom)\b",
+    re.IGNORECASE,
+)
+# "Identify everything that you can see in the example image" and close
+# variants ("... in the reference image").  Needs a header reference image.
+_IDENTIFY_RE = re.compile(
+    r"\bidentify\b[^.]{0,120}\b(?:example|reference)\s+image\b", re.IGNORECASE
+)
+# "Click on the TWO shortest towers" / "... tallest tower": a tower stack
+# height-ranking prompt on the same large canvas used by animal/electricity.
+_TOWERS_RE = re.compile(r"\btowers?\b", re.IGNORECASE)
+_TOWER_SIZE_RE = re.compile(
+    r"\b(?:shortest|shorter|short|lowest|smallest|tallest|taller|tall|"
+    r"longest|largest|highest)\b",
+    re.IGNORECASE,
 )
 _URL_RE = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)", re.DOTALL)
 _ARIA_INDEX_RE = re.compile(r"(\d+)")
@@ -221,6 +251,15 @@ def classify_board(board: dict) -> dict:
                 "direction": direction,
                 "reason": "9 challenge tiles with a header reference object",
             }
+        if _IDENTIFY_RE.search(prompt):
+            return {
+                **base,
+                "family": FAMILY_IDENTIFY_GRID,
+                "supported": True,
+                "reason": (
+                    "9 challenge tiles with a header example image to identify objects from"
+                ),
+            }
         return {**base, "reason": "9-tile grid without a size-comparison prompt"}
 
     if _canvas_is_large(canvas):
@@ -244,6 +283,20 @@ def classify_board(board: dict) -> dict:
                 "family": FAMILY_ELECTRICITY,
                 "supported": True,
                 "reason": "single large canvas electricity sticker-icon scene",
+            }
+        if _HOME_ICONS_RE.search(prompt):
+            return {
+                **base,
+                "family": FAMILY_ELECTRICITY,
+                "supported": True,
+                "reason": "single large canvas household item/pet sticker scene",
+            }
+        if _TOWERS_RE.search(prompt) and _TOWER_SIZE_RE.search(prompt):
+            return {
+                **base,
+                "family": FAMILY_TOWERS,
+                "supported": True,
+                "reason": "single large canvas tower-height selection scene",
             }
         return {
             **base,
@@ -491,8 +544,10 @@ def build_plan(
         "notes": [],
     }
 
-    if family == FAMILY_SIZE_GRID:
-        plan["solver"] = "size_grid"
+    if family in (FAMILY_SIZE_GRID, FAMILY_IDENTIFY_GRID):
+        plan["solver"] = (
+            "identify_grid" if family == FAMILY_IDENTIFY_GRID else "size_grid"
+        )
         selected = []
         seen: set[int] = set()
         for raw in analysis.get("selected") or ():
@@ -524,8 +579,14 @@ def build_plan(
             "expected": ["verify", "next", "submit"],
         }
 
-    elif family in (FAMILY_ANIMAL, FAMILY_ELECTRICITY):
-        plan["solver"] = "animal_scene" if family == FAMILY_ANIMAL else "icons"
+    elif family in (FAMILY_ANIMAL, FAMILY_ELECTRICITY, FAMILY_TOWERS):
+        plan["solver"] = (
+            "animal_scene"
+            if family == FAMILY_ANIMAL
+            else "towers"
+            if family == FAMILY_TOWERS
+            else "icons"
+        )
         points = _normalise_points(analysis.get("points"))
         plan["targets"] = points
         actions = []

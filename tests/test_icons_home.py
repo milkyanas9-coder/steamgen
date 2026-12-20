@@ -75,6 +75,22 @@ def _inside(point: tuple[float, float], box: tuple[int, int, int, int]) -> bool:
 
 
 @requires_models
+def test_home_prompt_picks_the_lamp_on_riot_capture() -> None:
+    path = ROOT / "tests" / "fixtures" / "electricity" / "home_lamp.png"
+    canvas = cv2.imread(str(path))
+    assert canvas is not None
+    prompt = "Select the item or pet commonly found at home"
+    analysis = analyze_icons(canvas, prompt)
+
+    assert analysis["category"] == "home"
+    points = analysis["points"]
+    assert len(points) == 1, f"expected one click, got {points}"
+    # The household target is the green lamp at canvas bbox (238, 365, 149, 162);
+    # the tiger/lion/penguin/crocodile stickers are wild animals and must lose.
+    assert _inside(points[0], (238, 365, 387, 527)), f"point {points[0]} outside lamp box"
+
+
+@requires_models
 @pytest.mark.parametrize(
     ("run", "name", "iron_box"),
     CASES,

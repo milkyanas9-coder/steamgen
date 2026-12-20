@@ -39,6 +39,35 @@ the package is not yet tagged.
   by CLIP positive-minus-decoy margin, with union-mask tightening; the live
   capture fixture `tests/fixtures/electricity/r6_canvas.png` pins the game
   controller click `(335, 544)` against the eraser's spurious iron match.
+  Household prompts (`Select the item or pet commonly found at home`,
+  `Click the item or pet you'd usually see at home`) classify into the same
+  `electricity` family / `icons` solver using `category="home"`; a new
+  zero-shot CLIP wild-animal veto (`HOME_WILD_LABELS`, margin 0.02) rejects
+  tiger/lion/penguin/crocodile stickers even when the multi-class head calls
+  them pets, with sticker-edge and area-prior fallbacks.  Live capture
+  `tests/fixtures/electricity/home_lamp.png` pins one click in the lamp box
+  `(238, 365, 149, 162)` in `tests/test_icons_home.py`.
+- Riot hCaptcha `identify_grid` family (`FAMILY_IDENTIFY_GRID`,
+  `classify_board` prompt+grid check, `build_plan` with
+  `solver="identify_grid"`/`.task` clicks, `analyze_identify_board` lazy
+  bridge, registered in `DEFAULT_ANALYZERS`, runner grid-click path):
+  `steamgen.solvers.identify_grid` builds raw+Gaussian/median blur variants to
+  strip the live ring/swirl overlay, runs YOLO11x COCO detection
+  (`artifacts/models/yolo11x.pt`, git-ignored, injectable for tests), derives
+  reference classes at ≥0.45 and selects tiles matching any reference class at
+  ≥0.45.  Offline live capture (`live_web_sso`) selects `[1, 6, 8]` (three
+  birds); tests in `tests/test_identify_grid.py` + runner mocks.
+- Riot hCaptcha `towers` family (`FAMILY_TOWERS`,
+  `Click on the TWO shortest towers` / tallest variants, `classify_board`,
+  `build_plan` with `solver="towers"` and multi-page canvas flow,
+  `analyze_towers_board` lazy bridge, `DEFAULT_ANALYZERS`):
+  `steamgen.solvers.towers` SAM-segments tower stacks in the standard ROI,
+  filters by size/fill/10 px border and mean Sobel edge ≥45 (rejecting
+  patterned-background SAM patches), collapses duplicate masks, ranks by
+  bbox height and clicks the mask's largest inscribed circle.  Offline page-2
+  capture selects the true shortest 78-px single-block tower and 115-px stack
+  and rejects taller/patterned candidates; `tests/test_towers.py` + runner
+  mocks cover prompt parsing, filtering, selection and bridge.
 - GitHub Actions setup for heavy CPU work (public repo
   `milkyanas9-coder/steamgen`; private-repo Actions on this account are
   blocked by a billing warning): `.github/workflows/ci.yml` runs `pytest -q`
@@ -140,7 +169,15 @@ the package is not yet tagged.
 - Home-prompt selection: exact clothes-iron prototype similarity
   (`HOME_IRON_PROTO = 0.78`) now overrides an animal-head veto, and when
   every proposal is vetoed the sticker-size prior is used instead of tiny
-  fragments.
+  fragments.  Wild-animal CLIP veto + house-hold sticker fallback prevent
+  tiger/lion stickers from winning over the actual household item.
+- Live Riot `--submit` on 2026-12-20 solved invisible hCaptcha across two
+  household-sticker pages (`token=true`, `passed=true`) and submitted the
+  real `PUT /api/v1/login`; Riot returned `auth_failure` (“username or
+  password may be incorrect”, exit 7).  This confirms the hCaptcha gate is
+  passable headlessly with the dedicated profile; the supplied credentials
+  need operator verification before another login attempt.  No secrets were
+  persisted in `summary.json`/`login_request.json`/`login_events.json`.
 
 ## [Unreleased] - 2026-12-18
 

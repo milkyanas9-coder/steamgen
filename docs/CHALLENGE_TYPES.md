@@ -313,11 +313,21 @@ Recon captures live in `20261218_233832`, `233919`, `234004`, `234035`,
 `234149`, `234348`.
 
 **Runner.** `steamgen.riot` + `scripts/live/riot_solve.py` logs in with the
-system Chrome, classifies the board (`size_grid` / `electricity` /
-`animal_scene` / `shape_drag` / `odd_row`), runs the matching solver and is
-**capture-only by default**; `--submit` (explicit operator approval only, one
-challenge per run) clicks the plan and Verify, never Skip.  Runbook and exit
-codes: `docs/OPERATIONS.md` (“Riot sign-in”).
+system Chrome, classifies the board (`size_grid` / `identify_grid` /
+`electricity` / `towers` / `animal_scene` / `shape_drag` / `odd_row`), runs the
+matching solver and is **capture-only by default**; `--submit` (explicit
+operator approval only, one challenge per run) clicks the plan and Verify,
+never Skip.  Runbook and exit codes: `docs/OPERATIONS.md` (“Riot sign-in”).
+
+**Live status (2026-12-20).** The dedicated persistent profile plus web-SSO
+PKCE flow reached the hCaptcha gate without the operator's personal browser.
+Live `--submit` runs solved the invisible hCaptcha, obtained a real
+`h-captcha-response` token and reached the sign-in `PUT /api/v1/login`
+(`after_login.png` captured).  Riot then returned
+`{"type":"auth","error":"auth_failure"}` and the page displayed its “Your
+username or password may be incorrect” message; no credentials/token/cookie
+were written to artifacts.  hCaptcha is no longer the blocker — the supplied
+username/password pair needs operator verification before another attempt.
 
 ### 9a. Canvas animal sticker scene 🟡
 
@@ -513,11 +523,14 @@ Next button is not yet observed live; the runner handles all three and fails
 closed otherwise.  Live submission is owned separately / pending live
 validation.
 
-### 9d. Canvas electricity sticker scene 🟡
+### 9d. Canvas electricity / household sticker scene 🟡
 
 **Prompt.** e.g. “Select the item that uses electricity to work” and other
-`electricity` / `electric` / `electrical` / `battery` phrasings, often
-2 pages.
+`electricity` / `electric` / `electrical` / `battery` phrasings, or household
+phrasings such as “Select the item or pet commonly found at home” / “Click the
+item or pet you’d usually see at home”; often 2 pages.  Both classify as
+`family="electricity"` and use the `icons` solver (`category="electricity"` or
+`category="home"`).
 
 **Layout.** Same direct `<canvas>` as §9a (500×470 CSS, 1000×940 backing,
 solvers use the ROI `canvas[270:910, 20:980]`): a gradient background with
@@ -525,9 +538,12 @@ solvers use the ROI `canvas[270:910, 20:980]`): a gradient background with
 20261219_154516/canvas.png`, copied to `tests/fixtures/electricity/
 r6_canvas.png`) showed a pink/white eraser, green game controller, yellow
 clothes hanger, manual toothbrush and blue-handled scissors; the game
-controller is the electricity target.  This is distinct from the Steam
-`.task`/point widget described in §1, even though both use
-`icons.analyze_icons`.
+controller is the electricity target.  A later live household board
+(`artifacts/runs/riot_solve/live_towers_fix/canvas.png`, copied to
+`tests/fixtures/electricity/home_lamp.png`) showed a green lamp, tiger, lion,
+penguin, crocodile, snake-like and small background stickers; the lamp is the
+target.  This is distinct from the Steam `.task`/point widget described in §1,
+even though both use `icons.analyze_icons`.
 
 **Classification / plan.** `classify_board` matches
 `\b(?:electricity|electric|electrical|battery)\b` on a large canvas before
@@ -550,10 +566,102 @@ union-like mask to a contained sticker when its margin is comparable.
 `tests/test_icons_electricity.py` pins the live capture click `(335, 544)`
 on the controller bbox `(249, 475, 171, 154)` and the eraser rejection.
 
+**Household selection.** `icons._select_home` combines the multi-class animal
+head with a zero-shot CLIP wild-animal veto (`HOME_WILD_LABELS`, 35 species):
+a proposal is wild when its best wild-animal similarity is at least
+`home_sim + HOME_WILD_MARGIN` (`0.02`).  Wild stickers (tiger/lion/penguin/
+crocodile) are never eligible; if every proposal is vetoed by the animal head,
+the sticker-edge + wild veto (`home_sticker_ok`) and then the sticker-area
+prior are used as fallbacks.  `tests/test_icons_home.py::
+test_home_prompt_picks_the_lamp_on_riot_capture` pins one click inside the
+lamp box `(238, 365, 149, 162)` on `home_lamp.png`; the pre-existing iron
+captures still pass.
+
 **Runner.** Multi-page `--submit` flow mirrors `animal_scene`: click the
 planned canvas point(s), wait for primary `Next`/`Verify`, advance via
 `wait_board_change` after `Next` and re-read/re-solve the next canvas (must
 stay `electricity`), then `Verify` on the last page and `wait_for_pass`.
 Live status: classification + page-1 solver validated on the saved capture;
-multi-page live submission not yet observed (the 2026-12-19 live runs drew
-`size_grid`).
+multi-page live submission of the electricity board not yet observed.  A live
+household-sticker board on 2026-12-20 was solved across both pages (one lamp
+click per page, token `true`, `passed=true`), reaching `/api/v1/login` where
+Riot answered `auth_failure`.
+
+### 9e. Identify-grid (“Identify everything … in the example image”) 🟡
+
+**Prompt.** “Identify everything that you can see in the example image”
+(close variants mention “reference image”).  Layout is the same 9-tile DOM
+grid (`.task`) plus one header reference image as `size_grid`; `classify_board`
+checks this prompt when the reference + 9 tiles are complete and
+`size_grid.parse_size_prompt` did not match, returning
+`family="identify_grid"` with `supported=true`.
+
+**Solver.** `steamgen.solvers.identify_grid.analyze_identify_grid(reference,
+tiles)`:
+
+1. Build denoised variants of each image: raw plus Gaussian (kernels
+   5/9/15/21/25) and median (5/11/15) blurs.  This removes the high-frequency
+   concentric ring/swirl overlays hCaptcha draws on live tiles, which otherwise
+   make birds misclassify as vases/cats/dogs.
+2. Run COCO object detection (YOLO11x, default weights
+   `artifacts/models/yolo11x.pt` — git-ignored, 224 px inference, conf 0.05)
+   on every variant and keep the max confidence per class per image.
+3. Classes in the example image with confidence ≥ `REF_THRESHOLD` (0.45) form
+   the reference class set.  A tile is selected when any reference class
+   reaches `TILE_THRESHOLD` (0.45) in that tile.
+4. Result contains 0-based tile indices in ascending order plus
+   `reference_classes`, per-tile evidence and thresholds.  No match returns an
+   empty selection (runner fails closed).
+
+**Bridge / plan.** `steamgen.riot.solvers.analyze_identify_board` downloads the
+reference and 9 tile images, calls the solver and normalises `selected`;
+registered in `DEFAULT_ANALYZERS[FAMILY_IDENTIFY_GRID]`.  `build_plan` emits
+`solver="identify_grid"`, one `click` action per selected tile index (clicks
+the same `.task` tiles as `size_grid`), then a single Verify/Next/Submit click
+(never Skip).  Runner `--submit` routes `identify_grid` through
+`click_grid_tiles` and the grid primary-button wait.
+
+**Validation.** Offline replay of live capture
+`artifacts/runs/riot_solve/live_web_sso` selects tiles `[1, 6, 8]` (the three
+birds; reference car/cat/bird evidence `0.905/0.839/0.687`; selected tiles
+bird `0.917/0.923/0.819`).  Unit/bridge tests in `tests/test_identify_grid.py`
+with an injected fake detector; no live submission observed yet.
+
+### 9f. Tower-height canvas (“Click on the TWO shortest towers”) 🟡
+
+**Prompt.** e.g. “Click on the TWO shortest towers” (variant counts/words and
+“tallest” supported by `parse_tower_prompt`); one 500×470 CSS (1000×940
+backing) canvas, often 2 pages, same patterned background and ROI
+`canvas[270:910, 20:980]` as the other canvas families.
+
+**Solver.** `steamgen.solvers.towers`:
+
+1. SAM automatic masks (`lines._sam_masks`, injectable `masks_provider`) on
+   the ROI; keep tower-stack masks with width 75–175, height 45–330, area
+   2500–45000, fill ≥ 0.70, not touching the ROI border (10 px), and mean
+   Sobel gradient ≥ 45.0.  The edge threshold rejects patterned-background
+   SAM patches (mean gradient ~16–24) that mimic tower bounding boxes; real
+   stacks score ~70–100.  Single-block towers are ~78 px tall with ~0.75
+   fill, so the lower bounds must stay low.
+2. Collapse overlapping/contained masks (overlap ≥ 0.70, largest first).
+3. Rank stacks by bounding-box pixel height ascending/descending according to
+   the prompt direction and choose the requested count.  Click point is the
+   largest inscribed circle centre in each chosen mask (`distanceTransform`),
+   converted back to 1000×940 canvas coordinates by adding the ROI offset.
+
+**Bridge / plan.** `steamgen.riot.solvers.analyze_towers_board` decodes the
+canvas data URI, calls `analyze_towers` lazily (optional `towers_debug.png`),
+normalises `points` and is registered in `DEFAULT_ANALYZERS[FAMILY_TOWERS]`.
+`classify_board` returns `family="towers"` for large canvases whose prompt
+mentions towers plus a shortest/tallest-style word.  `build_plan` emits
+`solver="towers"`, canvas click points mapped to page space and the same
+multi-page `Next`/`Verify` flow as `animal_scene`/`electricity`.
+
+**Validation.** On the page-2 capture from `live_towers` the solver selects
+height 78 (`bbox [232, 350, 102, 78]`, click `[304, 659]`) and height 115
+(`bbox [487, 314, 105, 115]`, click `[560, 641]`), rejecting 178/180-px
+stacks and background patches; page 1's two 112-px shortest stacks were
+already selected.  A live two-page attempt before the edge/threshold fix was
+rejected (`passed=false`), then another live run drew a different family
+(`animal_scene`) before the household fix.  Offline/bridge tests in
+`tests/test_towers.py`; a full live-passed towers submission is still pending.
