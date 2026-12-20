@@ -2728,6 +2728,10 @@ class FakeNativeChrome:
             return bool(self._plan().get("existing_session", False))
         return self._plan().get("auth_session", True)
 
+    def wait_for_auth_session(self, *, timeout=3.0, poll=0.15):
+        self.events.append(("wait_auth_session",))
+        return self._plan().get("auth_session", True)
+
     def close(self):
         self.events.append(("close",))
         self.closed = True
@@ -3131,6 +3135,18 @@ def test_native_profile_has_auth_session_reads_only_cookie_metadata(
     con.close()
     assert nc.profile_has_auth_session(profile) is False
     assert nc.profile_has_auth_session(tmp_path / "missing-profile") is False
+
+
+def test_native_wait_for_auth_session_returns_as_soon_as_cookie_exists(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot import native_chrome as nc
+
+    chrome = nc.NativeChrome(1, 1, tmp_path / "profile", tmp_path / "out")
+    answers = iter([False, False, True])
+    monkeypatch.setattr(chrome, "has_auth_session", lambda: next(answers))
+    monkeypatch.setattr(nc.time, "sleep", lambda _seconds: None)
+    assert chrome.wait_for_auth_session(timeout=1.0) is True
 
 
 def test_native_lean_chrome_flags_and_background_variants():

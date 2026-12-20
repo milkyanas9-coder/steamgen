@@ -332,11 +332,10 @@ def profile_has_auth_session(profile_dir: Path) -> bool:
                 with tempfile.TemporaryDirectory(prefix="steamgen-cookie-") as td:
                     tmp = Path(td) / path.name
                     shutil.copy2(path, tmp)
-                    journal = path.with_name(path.name + "-journal")
-                    if journal.is_file() and journal.stat().st_size:
-                        shutil.copy2(
-                            journal, tmp.with_name(tmp.name + "-journal")
-                        )
+                    for suffix in ("-journal", "-wal"):
+                        sidecar = path.with_name(path.name + suffix)
+                        if sidecar.is_file() and sidecar.stat().st_size:
+                            shutil.copy2(sidecar, tmp.with_name(tmp.name + suffix))
                     con = sqlite3.connect(
                         tmp.as_uri() + "?mode=ro", uri=True, timeout=1.0
                     )
@@ -513,11 +512,11 @@ def _post_click_message(target: int, x: int, y: int) -> bool:
         return False
     lp = ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
     ok = user32.PostMessageW(target, _WM_MOUSEMOVE, 0, lp)
-    time.sleep(0.02)
+    time.sleep(0.01)
     ok = user32.PostMessageW(target, _WM_LBUTTONDOWN, _MK_LBUTTON, lp) and ok
-    time.sleep(0.05)
+    time.sleep(0.03)
     ok = user32.PostMessageW(target, _WM_LBUTTONUP, 0, lp) and ok
-    time.sleep(0.25)
+    time.sleep(0.14)
     return bool(ok)
 
 
@@ -533,7 +532,7 @@ def _post_text_messages(target: int, text: str) -> bool:
         code_unit = units[i] | (units[i + 1] << 8)
         if not user32.PostMessageW(target, _WM_CHAR, code_unit, 1):
             return False
-        time.sleep(0.02)
+        time.sleep(0.01)
     return True
 
 
@@ -852,14 +851,14 @@ class NativeChrome:
                 return True
             if time.time() >= deadline:
                 return False
-            time.sleep(0.25)
+            time.sleep(0.1)
 
     def wait_for_any_title(
         self,
         prefixes: tuple[str, ...] | list[str],
         *,
         timeout: float = 30.0,
-        poll: float = 0.25,
+        poll: float = 0.1,
     ) -> str | None:
         """Return the first prefix that matches the window title, or ``None``."""
         items = list(prefixes)
@@ -945,7 +944,7 @@ class NativeChrome:
             ready = bool(WINDOWS and user32.IsWindow(self.hwnd) and self._render_target())
             if ready:
                 # Let the newly painted page settle before the first click.
-                time.sleep(0.8)
+                time.sleep(0.45)
             return ready
         return maximize_and_focus(self.hwnd)
 
@@ -979,6 +978,19 @@ class NativeChrome:
     def has_auth_session(self) -> bool:
         """True when the dedicated profile has a stored Riot login session."""
         return profile_has_auth_session(self.profile_dir)
+
+    def wait_for_auth_session(
+        self, *, timeout: float = 3.0, poll: float = 0.15
+    ) -> bool:
+        """Wait until the Riot session cookie is visible, usually <1s."""
+        deadline = time.time() + max(0.0, timeout)
+        while True:
+            if self.has_auth_session():
+                return True
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return False
+            time.sleep(max(0.05, min(poll, remaining)))
 
     def snapshot(self, name: str, *, redact: tuple[tuple[int, int, int, int], ...] = ()) -> Path | None:
         """Save a window screenshot with optional reference-coordinate redactions."""
@@ -1030,8 +1042,8 @@ class NativeChrome:
                     break
             except Exception:  # noqa: BLE001
                 break
-            time.sleep(0.25)
-        time.sleep(0.5)
+            time.sleep(0.1)
+        time.sleep(0.15)
         try:
             subprocess.run(  # noqa: S603,S607
                 ["taskkill", "/PID", str(self.pid), "/T", "/F"],
@@ -1043,7 +1055,7 @@ class NativeChrome:
         prune_profile_bloat(self.profile_dir)
         if self.desktop_handle:
             try:
-                time.sleep(0.2)
+                time.sleep(0.05)
                 user32.CloseDesktop(self.desktop_handle)
             except Exception:  # noqa: BLE001
                 pass

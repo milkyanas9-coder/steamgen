@@ -141,12 +141,13 @@ def test_run_login_uses_env_only_and_clears_it(tmp_path, monkeypatch):
     assert code == 0
     assert seen["user"] == "dummy-user"
     assert seen["pass"] == "dummy-pass-123"
+    assert cli.LOGIN_TIMEOUT_SECONDS == 10
     assert seen["argv"][:5] == [
         "--native",
         "--background",
         "--submit",
         "--timeout",
-        "30",
+        str(cli.LOGIN_TIMEOUT_SECONDS),
     ]
     assert seen["argv"][seen["argv"].index("--out") + 1] == str(out)
     assert seen["argv"][seen["argv"].index("--profile-dir") + 1] == str(profile)

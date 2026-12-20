@@ -244,15 +244,16 @@ accounts, and the launcher prints live counters after every account
 summary (exit 0 only if all succeeded).  The chosen values are loaded into
 memory only, placed in `RIOT_USER` / `RIOT_PASS` just for that account's run,
 and scrubbed from displayed output; the file is never modified, logged or
-copied.  Each account
-uses its own dedicated persistent profile under
+copied.  Each account uses its own dedicated persistent profile under
 `%LOCALAPPDATA%\steamgen\riot-profiles-native\<profile-id>` so sessions do not
 collide, with artifacts under `artifacts\runs\riot_gui\<timestamp>\account_NN`.
 `release\README.txt` and `release\credentials.example.txt` document the format
 for the operator.  Chrome is launched with a lean flag set (extensions, sync,
 translate, component updates, crash reporting and background services
 disabled) and disposable profile caches are pruned after each closed run;
-Riot session cookies and local storage are preserved.
+Riot session cookies and local storage are preserved.  The launcher caps the
+post-submit wait at 10 seconds and stops as soon as the Riot session cookie is
+present instead of always sleeping a fixed interval.
 
 Options: `--native` (plain-Chrome Windows login path), `--background`
 (run `--native` Chrome on an isolated hidden desktop), `--headed`,

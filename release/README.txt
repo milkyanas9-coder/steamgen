@@ -29,6 +29,9 @@ updates, crash reporting or background services), and disposable caches
 are pruned from the dedicated profile after each run. Riot session cookies
 and local storage are kept.
 
+The launcher caps the post-submit wait at 10 seconds and stops as soon as the
+Riot session cookie appears, instead of always sleeping a fixed interval.
+
 You can also skip the picker by passing a file path:
 
   RiotLogin.cmd C:\path\to\accounts.txt

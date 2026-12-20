@@ -2155,8 +2155,8 @@ def run_native_session(
             # The dedicated profile already holds an unexpired Riot session.
             # If the header still shows SIGN IN the stored session is stale,
             # so fall through to a normal single-submit login.
-            if not chrome.wait_for_signin_button(timeout=min(10.0, form_timeout)):
-                time.sleep(1.0)
+            if not chrome.wait_for_signin_button(timeout=min(4.0, form_timeout)):
+                time.sleep(0.2)
                 _native_snapshot(chrome, "native_logged_in.png", redact)
                 summary["login"] = {
                     "posted": False,
@@ -2297,9 +2297,9 @@ def run_native_session(
         )
 
         if outcome == RIOT_HOME_TITLE:
-            # Let the full SSO redirect finish (login-token -> authorize ->
-            # xsso -> homepage) and Chrome flush the session cookies.
-            time.sleep(3.0)
+            # Wait for the SSO redirect to store the session cookie; this
+            # normally completes in a few hundred ms, capped at 3s.
+            chrome.wait_for_auth_session(timeout=3.0)
             _native_snapshot(chrome, "native_logged_in.png", redact)
             chrome.close()
             if not chrome.has_auth_session():

@@ -22,6 +22,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 _MAX_CREDENTIALS_BYTES = 64 * 1024
+LOGIN_TIMEOUT_SECONDS = 10
 
 
 def parse_credentials_text(text: str) -> list[tuple[str, str]]:
@@ -210,7 +211,7 @@ def run_login(
             "--background",
             "--submit",
             "--timeout",
-            "30",
+            str(LOGIN_TIMEOUT_SECONDS),
             "--out",
             str(out_dir),
         ]
