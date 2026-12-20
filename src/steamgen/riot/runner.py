@@ -2421,6 +2421,24 @@ def run_native_session(
             return EXIT_VERIFICATION_REQUIRED
 
         _native_snapshot(chrome, "native_after_login.png", redact)
+        try:
+            diag_title = chrome.title()
+        except Exception:  # noqa: BLE001
+            diag_title = ""
+        try:
+            diag_texts = chrome.page_texts()[:12]
+        except Exception:  # noqa: BLE001
+            diag_texts = []
+        try:
+            diag_session = bool(chrome.has_auth_session())
+        except Exception:  # noqa: BLE001
+            diag_session = False
+        print(
+            "post-submit state: "
+            f"title={diag_title!r} has_session={diag_session} "
+            f"texts={diag_texts!r}",
+            flush=True,
+        )
         summary["login"] = {
             "posted": True,
             "has_success": False,
