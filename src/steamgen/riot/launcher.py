@@ -2,14 +2,18 @@
 
 On launch with no arguments the tool prints a short instruction, opens the
 native file picker (Explorer-style dialog), reads the selected credentials
-file into memory only, and runs the native background Riot login with
-``RIOT_USER`` / ``RIOT_PASS`` set just for the duration of the run.  Values are
-never displayed, logged or written to artifacts; displayed runner output is
-scrubbed of both values as a second line of defence.
+file into memory only, and processes each ``user:password`` line sequentially
+through the native background Riot login.  For every account ``RIOT_USER`` /
+``RIOT_PASS`` are set just for the duration of that account's run; values are
+never displayed, logged or written to artifacts.  Each account gets its own
+dedicated persistent Chrome profile and artifact subfolder so sessions do not
+collide.  Displayed runner output is scrubbed of the account credentials as a
+second line of defence.
 """
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import sys
@@ -18,73 +22,35 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 _MAX_CREDENTIALS_BYTES = 64 * 1024
-_KEY_ALIASES = {
-    "RIOT_USER": "user",
-    "RIOTUSER": "user",
-    "USERNAME": "user",
-    "USER": "user",
-    "RIOT_PASS": "password",
-    "RIOTPASS": "password",
-    "PASSWORD": "password",
-    "PASS": "password",
-}
 
 
-def _split_assignment(line: str) -> tuple[str, str] | None:
-    for sep in ("=", ":"):
-        if sep not in line:
-            continue
-        key, value = line.split(sep, 1)
-        norm = "_".join(key.strip().upper().split())
-        field = _KEY_ALIASES.get(norm)
-        if field:
-            return field, value.strip()
-    return None
+def parse_credentials_text(text: str) -> list[tuple[str, str]]:
+    """Parse ``user:password`` lines into a list of account pairs.
 
-
-def parse_credentials_text(text: str) -> tuple[str, str]:
-    """Parse a credentials file's text into ``(user, password)``.
-
-    Accepted formats (blank lines and ``#`` comment lines are ignored):
-
-    * ``RIOT_USER=...`` and ``RIOT_PASS=...`` (also ``username=`` /
-      ``password=``, with ``=`` or ``:`` as separator);
-    * exactly two lines: username on the first, password on the second.
-
-    Error messages never include file contents.
+    Blank lines and ``#`` comment lines are ignored.  A line splits on its
+    first colon so passwords may contain further colons.  Error messages
+    include only the line number, never file contents.
     """
-    lines = [
-        raw.strip()
-        for raw in text.splitlines()
-        if raw.strip() and not raw.lstrip().startswith("#")
-    ]
-    if not lines:
-        raise ValueError("The selected credentials file is empty.")
-
-    keyed: dict[str, str] = {}
-    for line in lines:
-        parsed = _split_assignment(line)
-        if parsed is not None:
-            field, value = parsed
-            keyed[field] = value
-    if keyed:
-        user = keyed.get("user", "")
-        password = keyed.get("password", "")
+    accounts: list[tuple[str, str]] = []
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ":" not in line:
+            raise ValueError(
+                f"Line {lineno} is not in user:password format."
+            )
+        user, password = line.split(":", 1)
+        user = user.strip()
+        password = password.strip()
         if not user or not password:
             raise ValueError(
-                "Credentials file must include both RIOT_USER and RIOT_PASS."
+                f"Line {lineno} must include both user and password around ':'."
             )
-        return user, password
-
-    if len(lines) != 2:
-        raise ValueError(
-            "Credentials file must contain either RIOT_USER=... and "
-            "RIOT_PASS=... lines, or exactly two lines: username then password."
-        )
-    user, password = lines[0], lines[1]
-    if not user or not password:
-        raise ValueError("Username or password is empty.")
-    return user, password
+        accounts.append((user, password))
+    if not accounts:
+        raise ValueError("The selected credentials file is empty.")
+    return accounts
 
 
 def _decode_credentials_bytes(raw: bytes) -> str:
@@ -98,8 +64,8 @@ def _decode_credentials_bytes(raw: bytes) -> str:
         return raw.decode("cp1252")
 
 
-def load_credentials_file(path: str | Path) -> tuple[str, str]:
-    """Load credentials from a user-selected text file without logging it."""
+def load_credentials_file(path: str | Path) -> list[tuple[str, str]]:
+    """Load ``user:password`` accounts without logging their contents."""
     p = Path(path)
     try:
         if not p.is_file():
@@ -113,8 +79,8 @@ def load_credentials_file(path: str | Path) -> tuple[str, str]:
         raise ValueError("The selected credentials file is empty.")
     if len(raw) > _MAX_CREDENTIALS_BYTES:
         raise ValueError(
-            "Credentials file is too large; use a small .txt file with the "
-            "account credentials."
+            "Credentials file is too large; use a small .txt file with one "
+            "user:password account per line."
         )
     try:
         text = _decode_credentials_bytes(raw)
@@ -132,6 +98,18 @@ def sanitize_output(text: str, secrets: tuple[str, ...]) -> str:
     return cleaned
 
 
+def mask_user(user: str) -> str:
+    """Return a short, partly masked account label for console output."""
+    name = user.strip()
+    if not name:
+        return "***"
+    local, sep, domain = name.partition("@")
+    if sep:
+        shown = local[:2] if len(local) > 2 else local[:1]
+        return f"{shown}***@{domain}"
+    return f"{name[:2]}***" if len(name) > 2 else "***"
+
+
 def _app_root() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -142,6 +120,22 @@ def default_runs_root() -> Path:
     if getattr(sys, "frozen", False):
         return _app_root() / "runs"
     return _app_root() / "artifacts" / "runs" / "riot_gui"
+
+
+def default_profile_root() -> Path:
+    return (
+        Path(os.environ.get("LOCALAPPDATA") or str(Path.home()))
+        / "steamgen"
+        / "riot-profiles-native"
+    )
+
+
+def profile_dir_for(user: str) -> Path:
+    """Deterministic dedicated profile folder for one Riot account."""
+    digest = hashlib.sha256(
+        user.strip().lower().encode("utf-8")
+    ).hexdigest()[:16]
+    return default_profile_root() / digest
 
 
 def make_run_dir() -> Path:
@@ -197,8 +191,13 @@ def choose_credentials_file(initial_dir: str | None = None) -> str:
             pass
 
 
-def run_login(user: str, password: str, out_dir: Path) -> tuple[int, str]:
-    """Run the native background login once and return scrubbed output."""
+def run_login(
+    user: str,
+    password: str,
+    out_dir: Path,
+    profile_dir: Path | None = None,
+) -> tuple[int, str]:
+    """Run the native background login once for one account."""
     os.environ["RIOT_USER"] = user
     os.environ["RIOT_PASS"] = password
     buf = io.StringIO()
@@ -206,20 +205,19 @@ def run_login(user: str, password: str, out_dir: Path) -> tuple[int, str]:
     try:
         from steamgen.riot import runner  # noqa: PLC0415
 
+        argv = [
+            "--native",
+            "--background",
+            "--submit",
+            "--timeout",
+            "30",
+            "--out",
+            str(out_dir),
+        ]
+        if profile_dir is not None:
+            argv.extend(["--profile-dir", str(profile_dir)])
         with redirect_stdout(buf), redirect_stderr(buf):
-            code = int(
-                runner.main(
-                    [
-                        "--native",
-                        "--background",
-                        "--submit",
-                        "--timeout",
-                        "30",
-                        "--out",
-                        str(out_dir),
-                    ]
-                )
-            )
+            code = int(runner.main(argv))
     except BaseException as exc:  # noqa: BLE001
         code = 1
         buf.write(f"\nerror: {type(exc).__name__}: {exc}\n")
@@ -257,6 +255,12 @@ def _self_check(extra: list[str]) -> int:
         return 1
 
 
+def _finish(code: int, picked: bool) -> int:
+    if picked and sys.stdin and sys.stdin.isatty():
+        _pause()
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "--check":
@@ -265,8 +269,10 @@ def main(argv: list[str] | None = None) -> int:
         print(
             "Riot Login (background)\n"
             "Usage: RiotLogin.cmd [credentials.txt]\n"
-            "With no file argument, Windows Explorer's file picker opens so you "
-            "can choose the credentials .txt file."
+            "The file holds one user:password account per line (comments "
+            "starting with # and blank lines are ignored). With no file "
+            "argument, Windows Explorer's file picker opens so you can choose "
+            "the credentials .txt file."
         )
         return 0
 
@@ -284,40 +290,72 @@ def main(argv: list[str] | None = None) -> int:
         picked = True
         if not path:
             print("No credentials file selected. Exiting.", flush=True)
-            if picked and sys.stdin and sys.stdin.isatty():
-                _pause()
-            return 2
+            return _finish(2, picked)
 
     try:
-        user, password = load_credentials_file(path)
+        accounts = load_credentials_file(path)
     except ValueError as exc:
         print(f"Credentials file error: {exc}", flush=True)
-        code = 2
-        if picked and sys.stdin and sys.stdin.isatty():
-            _pause()
-        return code
+        return _finish(2, picked)
 
     try:
-        out_dir = make_run_dir()
+        out_root = make_run_dir()
     except OSError as exc:
         print(str(exc), flush=True)
-        if picked and sys.stdin and sys.stdin.isatty():
-            _pause()
-        return 1
+        return _finish(1, picked)
 
-    print(f"Credentials file: {Path(path).name}", flush=True)
     print(
-        "Signing in to Riot in the background (one submission, hidden window)...",
+        f"Credentials file: {Path(path).name} ({len(accounts)} account(s))",
         flush=True,
     )
-    print(f"Artifacts: {out_dir}", flush=True)
-    code, text = run_login(user, password, out_dir)
-    if text.strip():
-        print(text.rstrip(), flush=True)
-    print(_result_line(code), flush=True)
-    if picked and sys.stdin and sys.stdin.isatty():
-        _pause()
-    return code
+    print(
+        "Running accounts sequentially in the background (one submission per "
+        "account, hidden window)...",
+        flush=True,
+    )
+    print(f"Artifacts: {out_root}", flush=True)
+
+    results: list[tuple[int, str, int]] = []
+    total = len(accounts)
+    for idx, (user, password) in enumerate(accounts, 1):
+        account_out = out_root / f"account_{idx:02d}"
+        try:
+            account_out.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            print(f"\nAccount {idx}/{total}: could not create artifacts: {exc}", flush=True)
+            results.append((idx, user, 1))
+            continue
+        profile_dir = profile_dir_for(user)
+        print(f"\nAccount {idx}/{total} ({mask_user(user)})", flush=True)
+        print(f"Artifacts: {account_out}", flush=True)
+        code, text = run_login(user, password, account_out, profile_dir=profile_dir)
+        if text.strip():
+            print(text.rstrip(), flush=True)
+        print(_result_line(code), flush=True)
+        results.append((idx, user, code))
+        user = password = ""
+
+    print("\nSummary:", flush=True)
+    for idx, user, code in results:
+        if code == 0:
+            status = "SUCCESS"
+        elif code == 7:
+            status = "FAILED (login rejected)"
+        elif code == 8:
+            status = "EMAIL VERIFICATION REQUIRED (not entered)"
+        else:
+            status = f"EXIT {code}"
+        print(f"  {idx}. {mask_user(user)}: {status}", flush=True)
+    succeeded = sum(1 for _, _, code in results if code == 0)
+    print(f"Processed {len(results)} account(s): {succeeded} succeeded.", flush=True)
+
+    final_code = 0
+    if len(results) != total or any(code != 0 for _, _, code in results):
+        final_code = next(
+            (code for _, _, code in results if code != 0),
+            1,
+        )
+    return _finish(final_code, picked)
 
 
 def _pause() -> None:

@@ -8,44 +8,35 @@ import os
 from steamgen.riot import launcher as cli
 
 
-def test_parse_credentials_keyed_formats():
-    assert cli.parse_credentials_text(
-        "RIOT_USER=alice@example.com\nRIOT_PASS=s3cret!\n"
-    ) == ("alice@example.com", "s3cret!")
-    assert cli.parse_credentials_text(
-        "# comment\n\nusername: bob\npassword: hunter2\n"
-    ) == ("bob", "hunter2")
-    assert cli.parse_credentials_text(
-        "  RIOT_PASS = pass word  \nRIOT_USER = carol\n"
-    ) == ("carol", "pass word")
-
-
-def test_parse_credentials_plain_two_line_format():
-    assert cli.parse_credentials_text("dave\np@ss=word:with:colons\n") == (
-        "dave",
-        "p@ss=word:with:colons",
+def test_parse_credentials_user_pass_lines():
+    text = (
+        "# accounts\n\n"
+        "alice@example.com:s3cret!\n"
+        "bob:p@ss:with:colons\n"
+        "  carol  :  pass word  \n"
     )
-    assert cli.parse_credentials_text("\n# my account\nerin\nplainpass\n\n") == (
-        "erin",
-        "plainpass",
-    )
-
-
-def test_parse_credentials_rejects_bad_files_without_echoing_values():
-    cases = [
-        "",
-        "\n# only comment\n",
-        "only-one-line",
-        "a\nb\nc\n",
-        "RIOT_USER=someone-only\n",
-        "RIOT_PASS=secret-only\n",
-        "RIOT_USER=\nRIOT_PASS=secret-only\n",
+    assert cli.parse_credentials_text(text) == [
+        ("alice@example.com", "s3cret!"),
+        ("bob", "p@ss:with:colons"),
+        ("carol", "pass word"),
     ]
-    for text in cases:
+
+
+def test_parse_credentials_rejects_bad_lines_without_echoing_values():
+    cases = [
+        ("", "empty"),
+        ("\n# only comment\n", "empty"),
+        ("only-one-value", "line 1"),
+        ("good:pass\nbadline\n", "line 2"),
+        (":secret-only\n", "line 1"),
+        ("someone-only:\n", "line 1"),
+    ]
+    for text, expected in cases:
         try:
             cli.parse_credentials_text(text)
         except ValueError as exc:
-            message = str(exc)
+            message = str(exc).lower()
+            assert expected in message
             assert "secret-only" not in message
             assert "someone-only" not in message
         else:  # pragma: no cover - defensive
@@ -54,8 +45,13 @@ def test_parse_credentials_rejects_bad_files_without_echoing_values():
 
 def test_load_credentials_file_handles_utf16_and_size_limit(tmp_path):
     utf16 = tmp_path / "creds-utf16.txt"
-    utf16.write_text("RIOT_USER=frank\nRIOT_PASS=letmein\n", encoding="utf-16")
-    assert cli.load_credentials_file(utf16) == ("frank", "letmein")
+    utf16.write_text(
+        "frank:letmein\ngrace:second-pass\n", encoding="utf-16"
+    )
+    assert cli.load_credentials_file(utf16) == [
+        ("frank", "letmein"),
+        ("grace", "second-pass"),
+    ]
 
     empty = tmp_path / "empty.txt"
     empty.write_bytes(b"")
@@ -89,6 +85,26 @@ def test_sanitize_output_scrubs_both_secrets():
     assert cleaned == "user=*** pass=*** ok"
 
 
+def test_mask_user_hides_most_of_account_name():
+    assert cli.mask_user("alice@example.com") == "al***@example.com"
+    assert cli.mask_user("ab@example.com") == "a***@example.com"
+    assert cli.mask_user("dummy-user") == "du***"
+    assert cli.mask_user("x") == "***"
+
+
+def test_profile_dir_for_is_deterministic_and_not_raw_username(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    first = cli.profile_dir_for("Alice@Example.com")
+    second = cli.profile_dir_for(" alice@example.com ")
+    other = cli.profile_dir_for("bob@example.com")
+    assert first == second
+    assert first != other
+    assert first.parent == tmp_path / "steamgen" / "riot-profiles-native"
+    assert "alice" not in first.name.lower()
+
+
 def test_run_login_uses_env_only_and_clears_it(tmp_path, monkeypatch):
     from steamgen.riot import runner
 
@@ -105,7 +121,10 @@ def test_run_login_uses_env_only_and_clears_it(tmp_path, monkeypatch):
     monkeypatch.delenv("RIOT_USER", raising=False)
     monkeypatch.delenv("RIOT_PASS", raising=False)
     out = tmp_path / "run"
-    code, text = cli.run_login("dummy-user", "dummy-pass-123", out)
+    profile = tmp_path / "profile"
+    code, text = cli.run_login(
+        "dummy-user", "dummy-pass-123", out, profile_dir=profile
+    )
     assert code == 0
     assert seen["user"] == "dummy-user"
     assert seen["pass"] == "dummy-pass-123"
@@ -116,7 +135,8 @@ def test_run_login_uses_env_only_and_clears_it(tmp_path, monkeypatch):
         "--timeout",
         "30",
     ]
-    assert str(out) in seen["argv"]
+    assert seen["argv"][seen["argv"].index("--out") + 1] == str(out)
+    assert seen["argv"][seen["argv"].index("--profile-dir") + 1] == str(profile)
     assert "dummy-user" not in text
     assert "dummy-pass-123" not in text
     assert "***" in text
@@ -131,22 +151,26 @@ def test_make_run_dir_uses_expected_root(tmp_path, monkeypatch):
     assert out.is_dir()
 
 
-def test_main_uses_picker_with_no_arguments(tmp_path, monkeypatch):
-    creds = tmp_path / "account.txt"
-    creds.write_text("RIOT_USER=dummy-user\nRIOT_PASS=dummy-pass-123\n", encoding="utf-8")
-    out = tmp_path / "run"
-    called = {}
+def test_main_picker_processes_multiple_accounts(tmp_path, monkeypatch):
+    creds = tmp_path / "accounts.txt"
+    creds.write_text(
+        "dummy-user:dummy-pass-123\n"
+        "second-user:second-pass-456\n"
+        "# trailing comment\n",
+        encoding="utf-8",
+    )
+    out_root = tmp_path / "run"
+    calls = []
 
     def fake_pick(initial_dir=None):
-        called["picker"] = True
         return str(creds)
 
-    def fake_run(user, password, out_dir):
-        called["run"] = (user, password, out_dir)
-        return 0, "login ok"
+    def fake_run(user, password, out_dir, profile_dir=None):
+        calls.append((user, password, out_dir, profile_dir))
+        return (0, "ok") if user == "dummy-user" else (7, "rejected")
 
     monkeypatch.setattr(cli, "choose_credentials_file", fake_pick)
-    monkeypatch.setattr(cli, "make_run_dir", lambda: out)
+    monkeypatch.setattr(cli, "make_run_dir", lambda: out_root)
     monkeypatch.setattr(cli, "run_login", fake_run)
     monkeypatch.setattr(cli, "_pause", lambda: None)
     buf = io.StringIO()
@@ -157,17 +181,29 @@ def test_main_uses_picker_with_no_arguments(tmp_path, monkeypatch):
     finally:
         cli.sys.stdout = old
     output = buf.getvalue()
-    assert code == 0
-    assert called["picker"] is True
-    assert called["run"] == ("dummy-user", "dummy-pass-123", out)
+    assert code == 7
+    assert len(calls) == 2
+    assert calls[0][0] == "dummy-user"
+    assert calls[0][1] == "dummy-pass-123"
+    assert calls[0][2] == out_root / "account_01"
+    assert calls[1][0] == "second-user"
+    assert calls[1][1] == "second-pass-456"
+    assert calls[1][2] == out_root / "account_02"
+    assert calls[0][3] != calls[1][3]
     assert "choose your riot account credentials" in output.lower()
-    assert "login succeeded" in output.lower()
+    assert "account 1/2" in output.lower()
+    assert "account 2/2" in output.lower()
+    assert "summary" in output.lower()
+    assert "processed 2 account(s): 1 succeeded" in output.lower()
     assert "dummy-pass-123" not in output
+    assert "second-pass-456" not in output
     assert "dummy-user" not in output
+    assert "second-user" not in output
 
 
 def test_main_cancel_picker_exits_cleanly(monkeypatch):
     monkeypatch.setattr(cli, "choose_credentials_file", lambda initial_dir=None: "")
+    monkeypatch.setattr(cli, "_pause", lambda: None)
     buf = io.StringIO()
     old = cli.sys.stdout
     cli.sys.stdout = buf
@@ -181,15 +217,24 @@ def test_main_cancel_picker_exits_cleanly(monkeypatch):
 
 def test_main_accepts_credentials_path_without_picker(tmp_path, monkeypatch):
     creds = tmp_path / "account.txt"
-    creds.write_text("RIOT_USER=dummy-user\nRIOT_PASS=dummy-pass-123\n", encoding="utf-8")
+    creds.write_text(
+        "dummy-user:dummy-pass-123\nsecond-user:second-pass-456\n",
+        encoding="utf-8",
+    )
     out = tmp_path / "run"
 
     def fail_pick(initial_dir=None):  # pragma: no cover
         raise AssertionError("picker must not open when a path is supplied")
 
+    runs = []
+
+    def fake_run(user, password, out_dir, profile_dir=None):
+        runs.append((user, out_dir))
+        return 0, "ok"
+
     monkeypatch.setattr(cli, "choose_credentials_file", fail_pick)
     monkeypatch.setattr(cli, "make_run_dir", lambda: out)
-    monkeypatch.setattr(cli, "run_login", lambda u, p, o: (0, "ok"))
+    monkeypatch.setattr(cli, "run_login", fake_run)
     buf = io.StringIO()
     old = cli.sys.stdout
     cli.sys.stdout = buf
@@ -198,11 +243,12 @@ def test_main_accepts_credentials_path_without_picker(tmp_path, monkeypatch):
     finally:
         cli.sys.stdout = old
     assert code == 0
+    assert len(runs) == 2
     assert "login succeeded" in buf.getvalue().lower()
 
 
 def test_self_check_passes_with_valid_credentials(tmp_path):
     creds = tmp_path / "account.txt"
-    creds.write_text("RIOT_USER=dummy-user\nRIOT_PASS=dummy-pass-123\n", encoding="utf-8")
+    creds.write_text("dummy-user:dummy-pass-123\n", encoding="utf-8")
     assert cli.main(["--check", str(creds)]) == 0
     assert cli.main(["--check", str(tmp_path / "missing.txt")]) == 1

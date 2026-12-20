@@ -234,14 +234,20 @@ release\RiotLogin.cmd C:\path\to\credentials.txt
 
 `release\RiotLogin.cmd` is the double-clickable console launcher for the
 background flow.  Run with no arguments, it opens the Windows file picker and
-asks the user to choose a credentials `.txt` file (`RIOT_USER=...` /
-`RIOT_PASS=...` lines, `username=` / `password=` lines, or two plain lines:
-username then password).  The chosen values are loaded into memory only,
-placed in `RIOT_USER` / `RIOT_PASS` for that run, and scrubbed from displayed
-output; the file is never modified, logged or copied.  The launcher runs
-`--native --background --submit` with the dedicated profile and artifacts under
-`artifacts\runs\riot_gui\<timestamp>`.  `release\README.txt` and
-`release\credentials.example.txt` document the format for the operator.
+asks the user to choose a credentials `.txt` file with one `user:password`
+account per line (blank lines and `#` comments ignored; the line splits on the
+first colon so passwords may contain colons).  Every account is then processed
+sequentially through `--native --background --submit`, one submission per
+account; a failed or verification-gated account does not stop the remaining
+accounts, and the launcher prints a per-account summary (exit 0 only if all
+succeeded).  The chosen values are loaded into memory only, placed in
+`RIOT_USER` / `RIOT_PASS` just for that account's run, and scrubbed from
+displayed output; the file is never modified, logged or copied.  Each account
+uses its own dedicated persistent profile under
+`%LOCALAPPDATA%\steamgen\riot-profiles-native\<profile-id>` so sessions do not
+collide, with artifacts under `artifacts\runs\riot_gui\<timestamp>\account_NN`.
+`release\README.txt` and `release\credentials.example.txt` document the format
+for the operator.
 
 Options: `--native` (plain-Chrome Windows login path), `--background`
 (run `--native` Chrome on an isolated hidden desktop), `--headed`,
