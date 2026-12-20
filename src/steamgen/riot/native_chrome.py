@@ -3,17 +3,19 @@
 Riot's anti-automation / hCaptcha risk check rejects logins coming from a
 CDP-controlled browser: the visible challenge appears and even a solved token
 is answered with ``auth_failure``.  A plain Chrome process launched with a
-dedicated ``--user-data-dir`` and driven with real OS keyboard/mouse events
-passes the invisible hCaptcha and reaches Riot's emailed-code verification
-screen, exactly like a normal browser.
+dedicated ``--user-data-dir`` and driven through Windows input passes the
+invisible hCaptcha and reaches Riot's homepage logged in via its main-site
+sign-in flow.
 
-This module only provides the low-level window/input primitives:
+Two window modes are supported:
 
-* find the Chrome top-level window belonging to the launched process,
-* verify it is the foreground window before every single input event
-  (abort instead of typing into another window),
-* click / type using Win32 ``SendInput``,
-* capture masked screenshots for safe artifact diagnostics.
+* foreground (default): the maximized Chrome window is activated and driven
+  with Win32 ``SendInput``.  Every input event verifies focus first.
+* background (``background=True``): Chrome runs on a private Windows desktop,
+  off the user's screen.  Clicks and Unicode text are delivered to Chrome's
+  render widget with posted window messages, which Chromium exposes as trusted
+  page events; the user's foreground window is never activated.  Screenshots
+  use ``PrintWindow`` because the private desktop is not the active screen.
 
 Credential values are never printed, logged or persisted here; callers pass
 them in and the snapshot helper redacts the credential field band.
@@ -22,6 +24,8 @@ them in and the snapshot helper redacts the credential field band.
 from __future__ import annotations
 
 import ctypes
+import os
+import secrets
 import sys
 import time
 from pathlib import Path
@@ -114,10 +118,87 @@ if WINDOWS:
     _KEYEVENTF_KEYUP = 0x0002
     _KEYEVENTF_UNICODE = 0x0004
 
+    _GENERIC_ALL = 0x10000000
+    _CREATE_NEW_PROCESS_GROUP = 0x00000200
+    _STARTF_USESHOWWINDOW = 0x00000001
+    _SW_SHOWMAXIMIZED = 3
+    _WM_MOUSEMOVE = 0x0200
+    _WM_LBUTTONDOWN = 0x0201
+    _WM_LBUTTONUP = 0x0202
+    _WM_CHAR = 0x0102
+    _WM_CLOSE = 0x0010
+    _MK_LBUTTON = 0x0001
+
+    class _STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wt.DWORD),
+            ("lpReserved", wt.LPWSTR),
+            ("lpDesktop", wt.LPWSTR),
+            ("lpTitle", wt.LPWSTR),
+            ("dwX", wt.DWORD),
+            ("dwY", wt.DWORD),
+            ("dwXSize", wt.DWORD),
+            ("dwYSize", wt.DWORD),
+            ("dwXCountChars", wt.DWORD),
+            ("dwYCountChars", wt.DWORD),
+            ("dwFillAttribute", wt.DWORD),
+            ("dwFlags", wt.DWORD),
+            ("wShowWindow", wt.WORD),
+            ("cbReserved2", wt.WORD),
+            ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", wt.HANDLE),
+            ("hStdOutput", wt.HANDLE),
+            ("hStdError", wt.HANDLE),
+        ]
+
+    class _PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wt.HANDLE),
+            ("hThread", wt.HANDLE),
+            ("dwProcessId", wt.DWORD),
+            ("dwThreadId", wt.DWORD),
+        ]
+
     user32.EnumWindows.argtypes = [
         ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM),
         wt.LPARAM,
     ]
+    user32.EnumChildWindows.argtypes = [
+        wt.HWND,
+        ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM),
+        wt.LPARAM,
+    ]
+    user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+    user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    user32.PostMessageW.restype = wt.BOOL
+    user32.CloseDesktop.argtypes = [wt.HANDLE]
+    user32.CloseDesktop.restype = wt.BOOL
+    user32.CreateDesktopW.argtypes = [
+        wt.LPCWSTR,
+        wt.LPCWSTR,
+        ctypes.c_void_p,
+        wt.DWORD,
+        wt.DWORD,
+        ctypes.c_void_p,
+    ]
+    user32.CreateDesktopW.restype = wt.HANDLE
+    kernel32.CreateProcessW.argtypes = [
+        wt.LPCWSTR,
+        wt.LPWSTR,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wt.BOOL,
+        wt.DWORD,
+        ctypes.c_void_p,
+        wt.LPCWSTR,
+        ctypes.POINTER(_STARTUPINFOW),
+        ctypes.POINTER(_PROCESS_INFORMATION),
+    ]
+    kernel32.CreateProcessW.restype = wt.BOOL
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.CloseHandle.restype = wt.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+    kernel32.WaitForSingleObject.restype = wt.DWORD
 
 
 def available() -> bool:
@@ -218,6 +299,155 @@ def _find_chrome_window(pid: int) -> int | None:
         return None
     wins.sort(reverse=True)
     return wins[0][1]
+
+
+def _find_render_widget(hwnd: int) -> int | None:
+    """Return the largest ``Chrome_RenderWidgetHostHWND`` child of ``hwnd``."""
+    if not WINDOWS or not hwnd:
+        return None
+    found: list[tuple[int, int]] = []
+    enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+
+    def cb(child, lparam):  # noqa: ANN001
+        cls = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(child, cls, 256)
+        if cls.value == "Chrome_RenderWidgetHostHWND":
+            rect = wt.RECT()
+            user32.GetWindowRect(child, ctypes.byref(rect))
+            area = (rect.right - rect.left) * (rect.bottom - rect.top)
+            found.append((area, int(child)))
+        return True
+
+    user32.EnumChildWindows(hwnd, enum_proc(cb), 0)
+    if not found:
+        return None
+    found.sort(reverse=True)
+    return found[0][1]
+
+
+def _capture_printwindow(hwnd: int):
+    """Capture a window off-screen with ``PrintWindow`` (works on hidden desktops)."""
+    if not WINDOWS or not hwnd:
+        return None
+    try:
+        from PIL import Image  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return None
+    rect = wt.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
+    width = rect.right - rect.left
+    height = rect.bottom - rect.top
+    if width <= 0 or height <= 0:
+        return None
+
+    gdi32 = ctypes.windll.gdi32
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wt.DWORD),
+            ("biWidth", wt.LONG),
+            ("biHeight", wt.LONG),
+            ("biPlanes", wt.WORD),
+            ("biBitCount", wt.WORD),
+            ("biCompression", wt.DWORD),
+            ("biSizeImage", wt.DWORD),
+            ("biXPelsPerMeter", wt.LONG),
+            ("biYPelsPerMeter", wt.LONG),
+            ("biClrUsed", wt.DWORD),
+            ("biClrImportant", wt.DWORD),
+        ]
+
+    class _BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", wt.DWORD * 1)]
+
+    gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+    gdi32.CreateCompatibleDC.restype = wt.HDC
+    gdi32.CreateDIBSection.argtypes = [
+        wt.HDC,
+        ctypes.c_void_p,
+        wt.UINT,
+        ctypes.POINTER(ctypes.c_void_p),
+        wt.HANDLE,
+        wt.DWORD,
+    ]
+    gdi32.CreateDIBSection.restype = wt.HBITMAP
+    gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+    gdi32.SelectObject.restype = wt.HGDIOBJ
+    gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+    gdi32.DeleteObject.restype = wt.BOOL
+    gdi32.DeleteDC.argtypes = [wt.HDC]
+    gdi32.DeleteDC.restype = wt.BOOL
+    user32.GetDC.argtypes = [wt.HWND]
+    user32.GetDC.restype = wt.HDC
+    user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+    user32.ReleaseDC.restype = ctypes.c_int
+    user32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
+    user32.PrintWindow.restype = wt.BOOL
+
+    screen_dc = user32.GetDC(0)
+    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+    bmp = None
+    old = None
+    try:
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = width
+        bmi.bmiHeader.biHeight = -height
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bits = ctypes.c_void_p()
+        bmp = gdi32.CreateDIBSection(
+            screen_dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0
+        )
+        if not bmp or not bits.value:
+            return None
+        old = gdi32.SelectObject(mem_dc, bmp)
+        if not user32.PrintWindow(hwnd, mem_dc, 2):  # PW_RENDERFULLCONTENT
+            return None
+        raw = ctypes.string_at(bits, width * height * 4)
+        return Image.frombuffer("RGB", (width, height), raw, "raw", "BGRX", 0, 1).copy()
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if old:
+            gdi32.SelectObject(mem_dc, old)
+        if bmp:
+            gdi32.DeleteObject(bmp)
+        if mem_dc:
+            gdi32.DeleteDC(mem_dc)
+        if screen_dc:
+            user32.ReleaseDC(0, screen_dc)
+
+
+def _post_click_message(target: int, x: int, y: int) -> bool:
+    """Post a trusted left click to Chrome's render widget (client coords)."""
+    if not WINDOWS or not target:
+        return False
+    lp = ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
+    ok = user32.PostMessageW(target, _WM_MOUSEMOVE, 0, lp)
+    time.sleep(0.02)
+    ok = user32.PostMessageW(target, _WM_LBUTTONDOWN, _MK_LBUTTON, lp) and ok
+    time.sleep(0.05)
+    ok = user32.PostMessageW(target, _WM_LBUTTONUP, 0, lp) and ok
+    time.sleep(0.25)
+    return bool(ok)
+
+
+def _post_text_messages(target: int, text: str) -> bool:
+    """Post exact Unicode character messages to Chrome's render widget."""
+    if not WINDOWS or not target:
+        return False
+    try:
+        units = text.encode("utf-16-le")
+    except UnicodeEncodeError:
+        return False
+    for i in range(0, len(units), 2):
+        code_unit = units[i] | (units[i + 1] << 8)
+        if not user32.PostMessageW(target, _WM_CHAR, code_unit, 1):
+            return False
+        time.sleep(0.02)
+    return True
 
 
 def window_title(hwnd: int) -> str:
@@ -350,11 +580,26 @@ def type_text_checked(hwnd: int, text: str) -> bool:
 class NativeChrome:
     """A plain Chrome window launched on a dedicated profile (no CDP)."""
 
-    def __init__(self, pid: int, hwnd: int, profile_dir: Path, out_dir: Path):
+    def __init__(
+        self,
+        pid: int,
+        hwnd: int,
+        profile_dir: Path,
+        out_dir: Path,
+        *,
+        background: bool = False,
+        render_hwnd: int | None = None,
+        desktop_handle: int | None = None,
+        desktop_name: str | None = None,
+    ):
         self.pid = pid
         self.hwnd = hwnd
         self.profile_dir = profile_dir
         self.out_dir = out_dir
+        self.background = bool(background)
+        self.render_hwnd = int(render_hwnd) if render_hwnd else None
+        self.desktop_handle = desktop_handle
+        self.desktop_name = desktop_name
         self._closed = False
 
     @classmethod
@@ -366,6 +611,7 @@ class NativeChrome:
         *,
         chrome_path: str,
         window_timeout: float = 30.0,
+        background: bool = False,
     ) -> "NativeChrome":
         """Start a plain Chrome process on ``profile_dir`` and find its window."""
         import subprocess  # noqa: PLC0415
@@ -376,6 +622,113 @@ class NativeChrome:
         profile_dir.mkdir(parents=True, exist_ok=True)
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
+
+        if background:
+            import threading  # noqa: PLC0415
+
+            name = f"steamgen-riot-{os.getpid()}-{secrets.token_hex(4)}"
+            hdesk = user32.CreateDesktopW(name, None, None, 0, _GENERIC_ALL, None)
+            if not hdesk:
+                raise RuntimeError("could not create an isolated Windows desktop")
+
+            def _cleanup(pid: int | None = None) -> None:
+                if pid:
+                    try:
+                        subprocess.run(  # noqa: S603,S607
+                            ["taskkill", "/PID", str(pid), "/T", "/F"],
+                            capture_output=True,
+                            timeout=15,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    user32.CloseDesktop(hdesk)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            cmdline = subprocess.list2cmdline(
+                [
+                    chrome_path,
+                    f"--user-data-dir={profile_dir}",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--start-maximized",
+                    "--disable-background-timer-throttling",
+                    "--disable-renderer-backgrounding",
+                    "--disable-backgrounding-occluded-windows",
+                    url,
+                ]
+            )
+            startup = _STARTUPINFOW()
+            startup.cb = ctypes.sizeof(startup)
+            startup.lpDesktop = "winsta0\\" + name
+            startup.dwFlags = _STARTF_USESHOWWINDOW
+            startup.wShowWindow = _SW_SHOWMAXIMIZED
+            info = _PROCESS_INFORMATION()
+            ok = kernel32.CreateProcessW(
+                chrome_path,
+                ctypes.create_unicode_buffer(cmdline),
+                None,
+                None,
+                False,
+                _CREATE_NEW_PROCESS_GROUP,
+                None,
+                None,
+                ctypes.byref(startup),
+                ctypes.byref(info),
+            )
+            if not ok:
+                _cleanup()
+                raise RuntimeError("could not start Chrome on the isolated desktop")
+            pid = int(info.dwProcessId)
+            if info.hThread:
+                kernel32.CloseHandle(info.hThread)
+            process_handle = info.hProcess
+            found: dict = {}
+
+            def worker() -> None:  # runs on the private desktop for EnumWindows
+                if not user32.SetThreadDesktop(hdesk):
+                    found["error"] = "could not attach helper to private desktop"
+                    return
+                deadline = time.time() + max(5.0, window_timeout)
+                while time.time() < deadline:
+                    if kernel32.WaitForSingleObject(process_handle, 0) == 0:
+                        found["exited"] = True
+                        return
+                    hwnd = _find_chrome_window(pid)
+                    if hwnd:
+                        render_hwnd = _find_render_widget(hwnd)
+                        if render_hwnd:
+                            found["hwnd"] = hwnd
+                            found["render_hwnd"] = render_hwnd
+                            return
+                    time.sleep(0.3)
+
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            thread.join(timeout=max(5.0, window_timeout) + 2.0)
+            if process_handle:
+                kernel32.CloseHandle(process_handle)
+            if not found.get("hwnd"):
+                _cleanup(pid)
+                if found.get("exited"):
+                    raise RuntimeError(
+                        "Chrome exited immediately; is the dedicated profile already open?"
+                    )
+                if found.get("error"):
+                    raise RuntimeError(found["error"])
+                raise RuntimeError("Chrome window did not appear")
+            return cls(
+                pid,
+                found["hwnd"],
+                profile_dir,
+                out_dir,
+                background=True,
+                render_hwnd=found["render_hwnd"],
+                desktop_handle=hdesk,
+                desktop_name=name,
+            )
+
         proc = subprocess.Popen(  # noqa: S603 - fixed executable + fixed flags
             [
                 chrome_path,
@@ -442,20 +795,31 @@ class NativeChrome:
                 return None
             time.sleep(max(0.05, min(poll, remaining)))
 
+    def _capture_image(self):
+        """Capture the window: PrintWindow off-screen, ImageGrab when visible."""
+        if self.background:
+            return _capture_printwindow(self.hwnd)
+        try:
+            from PIL import ImageGrab  # noqa: PLC0415
+        except Exception:  # noqa: BLE001
+            return None
+        left, top, w, h = window_rect(self.hwnd)
+        if w <= 0 or h <= 0:
+            return None
+        try:
+            return ImageGrab.grab(bbox=(left, top, left + w, top + h))
+        except Exception:  # noqa: BLE001
+            return None
+
     def _signin_button_visible(self) -> bool:
         """True when the red homepage SIGN IN button has painted."""
         if not WINDOWS:
             return False
-        try:
-            from PIL import ImageGrab  # noqa: PLC0415
-        except Exception:  # noqa: BLE001
+        img = self._capture_image()
+        if img is None:
             return False
-        left, top, w, h = window_rect(self.hwnd)
+        w, h = img.size
         if w <= 0 or h <= 0:
-            return False
-        try:
-            img = ImageGrab.grab(bbox=(left, top, left + w, top + h))
-        except Exception:  # noqa: BLE001
             return False
         x1 = max(0, int(SIGNIN_BUTTON_BOX[0] * (w / REF_SIZE[0])))
         y1 = max(0, int(SIGNIN_BUTTON_BOX[1] * (h / REF_SIZE[1])))
@@ -487,13 +851,42 @@ class NativeChrome:
             time.sleep(max(0.05, min(poll, remaining)))
 
     def focus(self) -> bool:
+        if self.background:
+            ready = bool(
+                WINDOWS
+                and user32.IsWindow(self.hwnd)
+                and self.render_hwnd
+                and user32.IsWindow(self.render_hwnd)
+            )
+            if ready:
+                # Let the newly painted page settle before the first click.
+                time.sleep(0.8)
+            return ready
         return maximize_and_focus(self.hwnd)
 
     def click_ref(self, ix: float, iy: float) -> bool:
+        if self.background:
+            if not (WINDOWS and self.render_hwnd and user32.IsWindow(self.render_hwnd)):
+                return False
+            sx, sy = to_screen(ix, iy, window_rect(self.hwnd))
+            cleft, ctop, cw, ch = window_rect(self.render_hwnd)
+            cx, cy = sx - cleft, sy - ctop
+            if not (0 <= cx < cw and 0 <= cy < ch):
+                raise ValueError(
+                    f"background click outside render widget: {(cx, cy)} not in {(cw, ch)}"
+                )
+            ok = _post_click_message(self.render_hwnd, cx, cy)
+            return bool(ok and user32.IsWindow(self.hwnd))
         x, y = to_screen(ix, iy, window_rect(self.hwnd))
         return click_checked(self.hwnd, x, y)
 
     def type_text(self, text: str) -> bool:
+        if self.background:
+            return bool(
+                self.render_hwnd
+                and _post_text_messages(self.render_hwnd, text)
+                and user32.IsWindow(self.hwnd)
+            )
         return type_text_checked(self.hwnd, text)
 
     def has_auth_session(self) -> bool:
@@ -505,15 +898,14 @@ class NativeChrome:
         if not WINDOWS:
             return None
         try:
-            from PIL import Image, ImageDraw, ImageGrab  # noqa: PLC0415
+            from PIL import ImageDraw  # noqa: PLC0415
         except Exception:  # noqa: BLE001
             return None
-        left, top, w, h = window_rect(self.hwnd)
+        img = self._capture_image()
+        if img is None:
+            return None
+        w, h = img.size
         if w <= 0 or h <= 0:
-            return None
-        try:
-            img = ImageGrab.grab(bbox=(left, top, left + w, top + h))
-        except Exception:  # noqa: BLE001
             return None
         if redact:
             draw = ImageDraw.Draw(img)
@@ -540,7 +932,7 @@ class NativeChrome:
         import subprocess  # noqa: PLC0415
 
         try:
-            user32.PostMessageW(self.hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            user32.PostMessageW(self.hwnd, _WM_CLOSE, 0, 0)
         except Exception:  # noqa: BLE001
             pass
         # Give Chrome time to close gracefully so cookies are flushed.
@@ -561,3 +953,10 @@ class NativeChrome:
             )
         except Exception:  # noqa: BLE001
             pass
+        if self.desktop_handle:
+            try:
+                time.sleep(0.2)
+                user32.CloseDesktop(self.desktop_handle)
+            except Exception:  # noqa: BLE001
+                pass
+            self.desktop_handle = None

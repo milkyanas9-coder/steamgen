@@ -219,18 +219,22 @@ never written to artifacts or logs:
 $env:RIOT_USER = "..."; $env:RIOT_PASS = "..."
 # Real sign-in on Windows: plain Chrome via riotgames.com/en Sign In
 # (main-site flow normally logs in without OTP; stops at email gate if asked)
+# Background (recommended): hidden isolated desktop, no focus/cursor change
+.venv\Scripts\python.exe scripts\live\riot_solve.py --native --background --submit
+# Foreground fallback: same flow, visible maximized Chrome window
 .venv\Scripts\python.exe scripts\live\riot_solve.py --native --submit
 # Playwright engine (default): hCaptcha board capture/planning only
 .venv\Scripts\python.exe scripts\live\riot_solve.py            # capture-only plan (default)
 .venv\Scripts\python.exe scripts\live\riot_solve.py --submit   # ONLY with operator approval
 ```
 
-Options: `--native` (plain-Chrome OS-input login path; Windows only),
-`--headed`, `--timeout <s>` (challenge/login wait, default 20),
-`--max-pages <n>` (canvas pages when submitting, default 3), `--out <dir>`,
-`--profile-dir <dir>` (default `%LOCALAPPDATA%\steamgen\riot-profile` for
-Playwright and `%LOCALAPPDATA%\steamgen\riot-profile-native` for `--native`)
-and `--fresh-profile` (ephemeral in-memory browser context; Playwright engine
+Options: `--native` (plain-Chrome Windows login path), `--background`
+(run `--native` Chrome on an isolated hidden desktop), `--headed`,
+`--timeout <s>` (challenge/login wait, default 20), `--max-pages <n>` (canvas
+pages when submitting, default 3), `--out <dir>`, `--profile-dir <dir>`
+(default `%LOCALAPPDATA%\steamgen\riot-profile` for Playwright and
+`%LOCALAPPDATA%\steamgen\riot-profile-native` for `--native`) and
+`--fresh-profile` (ephemeral in-memory browser context; Playwright engine
 only).  Both engines launch the installed system Chrome on a *dedicated
 persistent profile* (never the user's Brave/Chrome profile) so Riot's
 trusted-device cookies survive between runs; treat those profiles like
@@ -252,22 +256,32 @@ use `--native --submit` for real sign-in.
 - **`--native --submit` (real login, Windows):** launches plain system Chrome
   (no Playwright/CDP, no automation flags) at `https://www.riotgames.com/en`
   on the dedicated native profile, waits for the header **Sign In** button,
-  clicks it, verifies the window is foreground before every input, fills
-  username/password with OS input, ticks “Stay signed in”, clicks Sign In
+  clicks it, fills username/password, ticks “Stay signed in”, clicks Sign In
   **exactly once** and waits for Riot's SSO flow to return to the homepage.  It
   then closes Chrome and confirms the profile actually stored Riot's SSO
   session cookies (names/expiry only, never values) before reporting success
   with exit code `0`; credentials are never retried.  If the homepage returns
   without a stored session it exits `7` (login failed).  If Riot ever still
   shows the emailed-code `Verification Required` screen, the runner stops there
-  with exit code `8` and **leaves that Chrome window open** for the operator to
-  enter the code; no MFA bypass, no automatic Send/Resend, no retry.  When the
-  dedicated profile already holds an unexpired Riot session and the header no
-  longer offers Sign In, the run reports success without typing credentials or
+  with exit code `8`; foreground mode **leaves that Chrome window open** for the
+  operator to enter the code, while `--background` closes it without typing a
+  code; no MFA bypass, no automatic Send/Resend, no retry.  When the dedicated
+  profile already holds an unexpired Riot session and the header no longer
+  offers Sign In, the run reports success without typing credentials or
   submitting.  Any failure (form not loaded, focus lost, timeout) stops without
   re-clicking and closes the window.  `--native` without `--submit` only opens
   the homepage and saves a screenshot (no typing or clicks).  `--fresh-profile`
   is rejected on this path.
+  - **`--background`:** Chrome is created on a unique private Windows desktop
+    (`winsta0\steamgen-riot-*`), so no window appears on the user's screen, the
+    foreground app is never activated and the cursor does not move.  The
+    helper attaches a worker thread to that desktop to enumerate Chrome's
+    window and render widget.  Clicks and Unicode character messages are posted
+    directly to the render widget (Chromium exposes them as `isTrusted` page
+    events), diagnostics use `PrintWindow` instead of screen capture, and the
+    private desktop/Chrome process tree is torn down at the end of the run.
+    Foreground mode keeps the original OS `SendInput` path with per-event focus
+    checks.
 - **Playwright engine (default):** starts at the real web SSO authorize URL
   (`auth.riotgames.com/authorize?...`) with a fresh PKCE
   `code_verifier`/S256 `code_challenge` and `state` per run (stored in memory
@@ -308,10 +322,12 @@ returns logged in without an email-code prompt, but Riot may still require a
 six-digit code emailed for a new or unverified device (`Remember this device
 for 30 days`).  Complete that step once interactively in the dedicated profile
 so later runs can reuse the trusted device; the runner never attempts to
-bypass MFA or click Send/Resend automatically.  With `--native --submit` the
-plain Chrome window is left open on the verification screen for the operator;
-with the Playwright engine the run exits with code `8` and leaves the browser
-state for the operator.
+bypass MFA or click Send/Resend automatically.  With foreground
+`--native --submit` the plain Chrome window is left open on the verification
+screen for the operator; with `--native --background --submit` the hidden
+window is closed and the run exits `8` (rerun foreground only if interactive
+verification is needed); with the Playwright engine the run exits with code `8`
+and leaves the browser state for the operator.
 
 Alternative without a browser/OTP: if Riot Client is installed **and signed
 in**, its loopback API exposes the current account's Riot ID.  This only works

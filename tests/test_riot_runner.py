@@ -2662,9 +2662,26 @@ class FakeNativeChrome:
         self.launch_args = None
 
     @classmethod
-    def launch(cls, profile_dir, url, out_dir, *, chrome_path, window_timeout):
+    def launch(
+        cls,
+        profile_dir,
+        url,
+        out_dir,
+        *,
+        chrome_path,
+        window_timeout,
+        background=False,
+    ):
         inst = cls()
-        inst.launch_args = (profile_dir, url, out_dir, chrome_path, window_timeout)
+        inst.background = bool(background)
+        inst.launch_args = (
+            profile_dir,
+            url,
+            out_dir,
+            chrome_path,
+            window_timeout,
+            background,
+        )
         cls.last = inst
         return inst
 
@@ -2762,11 +2779,12 @@ def test_native_session_signs_in_via_main_site_without_otp(tmp_path, monkeypatch
     )
     assert code == EXIT_OK == 0
     assert chrome is not None
-    prof, url, outdir, chrome_path, _ = chrome.launch_args
+    prof, url, outdir, chrome_path, _, background = chrome.launch_args
     assert prof == profile
     assert url == rr.NATIVE_HOME_URL == "https://www.riotgames.com/en"
     assert outdir == out
     assert chrome_path == rr.CHROME
+    assert background is False
     assert chrome.typed == ["dummy-user", "dummy-pass-123"]
     assert chrome.clicks == [
         COORD_SIGNIN,
@@ -2825,6 +2843,50 @@ def test_native_session_signs_in_via_main_site_without_otp(tmp_path, monkeypatch
             blob = path.read_bytes()
             assert b"dummy-pass-123" not in blob
             assert b"dummy-user" not in blob
+
+
+def test_native_background_session_passes_flag_and_never_leaves_window_open(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot.native_chrome import RIOT_HOME_TITLE
+
+    rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {
+            "titles": {RIOT_HOME_TITLE: True, "Sign in": True},
+            "signin_button": True,
+            "outcome": RIOT_HOME_TITLE,
+        },
+        ("--submit", "--background", "--timeout", "1"),
+    )
+    assert code == EXIT_OK
+    assert chrome.launch_args[-1] is True
+    assert summary["background"] is True
+    assert chrome.closed is True
+    assert chrome.typed == ["dummy-user", "dummy-pass-123"]
+    assert summary["login"]["has_success"] is True
+
+
+def test_native_background_verification_gate_closes_instead_of_leaving_window(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot.native_chrome import RIOT_HOME_TITLE, VERIFICATION_TITLE
+
+    rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {
+            "titles": {RIOT_HOME_TITLE: True, "Sign in": True},
+            "signin_button": True,
+            "outcome": VERIFICATION_TITLE,
+        },
+        ("--submit", "--background", "--timeout", "1"),
+    )
+    assert code == EXIT_VERIFICATION_REQUIRED == 8
+    assert summary["background"] is True
+    assert summary["login"]["verification_required"] is True
+    assert chrome.closed is True
 
 
 def test_native_verification_gate_leaves_window_open(tmp_path, monkeypatch):
@@ -3102,11 +3164,27 @@ def test_native_rejects_fresh_profile_without_launching(tmp_path, monkeypatch):
     assert "--fresh-profile" in saved["error"]
 
 
+def test_background_flag_requires_native(tmp_path, monkeypatch):
+    import steamgen.riot.runner as rr
+
+    monkeypatch.setenv("RIOT_USER", "dummy-user")
+    monkeypatch.setenv("RIOT_PASS", "dummy-pass-123")
+    args = rr.parse_args(["--background", "--submit", "--out", str(tmp_path / "out")])
+    code, summary = rr.run_session(args)
+    assert code == EXIT_ERROR
+    assert "--background requires --native" in summary["error"]
+
+
 def test_parse_args_native_flag_opt_in():
     import steamgen.riot.runner as rr
 
     assert rr.parse_args([]).native is False
+    assert rr.parse_args([]).background is False
     args = rr.parse_args(["--native", "--submit"])
     assert args.native is True
     assert args.submit is True
+    assert args.background is False
     assert args.profile_dir is None
+    bg = rr.parse_args(["--native", "--background", "--submit"])
+    assert bg.native is True
+    assert bg.background is True

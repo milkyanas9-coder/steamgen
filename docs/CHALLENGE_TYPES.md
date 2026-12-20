@@ -335,15 +335,19 @@ cookies (`__Secure-access_token`, `__Secure-session_state`, xsso refresh
 token).  The `--native --submit` engine (`steamgen.riot.native_chrome`) now
 uses this main-site flow: plain system Chrome, dedicated persistent profile
 `%LOCALAPPDATA%\steamgen\riot-profile-native`, no CDP/automation flags,
-foreground-checked OS input, exactly one Sign In click, and post-login
-verification that the profile holds an unexpired Riot session cookie (metadata
-only; values never read/logged).  If Riot ever still shows the email gate it
-stops there with exit code `8`, leaving that window open for the operator to
-enter the emailed code; an existing unexpired profile session is reported as
-success without typing credentials.  The Playwright engine remains for
-hCaptcha board capture/research.  No credentials/tokens/cookies are written to
-artifacts (native snapshots redact the credential form and Chrome password
-popup).
+exactly one Sign In click, and post-login verification that the profile holds
+an unexpired Riot session cookie (metadata only; values never read/logged).
+`--native --background --submit` runs the same flow with Chrome confined to a
+unique private Windows desktop: posted window messages deliver trusted
+click/Unicode page events without activating the window, `PrintWindow` handles
+diagnostics, and the user's foreground app/cursor are untouched.  If Riot ever
+still shows the email gate it stops there with exit code `8` (foreground mode
+leaves the window open for the operator to enter the emailed code; background
+mode closes it without typing a code); an existing unexpired profile session
+is reported as success without typing credentials.  The Playwright engine
+remains for hCaptcha board capture/research.  No credentials/tokens/cookies are
+written to artifacts (native snapshots redact the credential form and Chrome
+password popup).
 
 ### 9a. Canvas animal sticker scene 🟡
 

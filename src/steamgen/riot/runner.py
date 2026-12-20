@@ -6,13 +6,16 @@ Two engines are available:
     Launches plain system Chrome on a dedicated persistent profile (no
     Playwright/CDP, no automation flags) at ``https://www.riotgames.com/en``,
     clicks the site's Sign In button, and fills/submits Riot's sign-in form
-    with OS-level keyboard/mouse input.  The invisible hCaptcha passes without
-    a challenge (CDP-controlled browsers trigger a visible challenge and Riot
-    answers ``auth_failure`` even for valid credentials).  Riot's main-site
-    web SSO flow returns logged in without an emailed-code prompt (unlike the
-    ``account.riotgames.com`` flow); if Riot ever does show the emailed-code
-    ``Verification Required`` screen, the runner stops there and leaves that
-    window open for the operator.  Never submits more than once.
+    with Windows input.  The invisible hCaptcha passes without a challenge
+    (CDP-controlled browsers trigger a visible challenge and Riot answers
+    ``auth_failure`` even for valid credentials).  Riot's main-site web SSO
+    flow returns logged in without an emailed-code prompt (unlike the
+    ``account.riotgames.com`` flow).  With ``--background`` Chrome runs on an
+    isolated hidden Windows desktop instead of taking foreground focus.  If
+    Riot ever does show the emailed-code ``Verification Required`` screen, the
+    runner stops there; foreground mode leaves that window open for the
+    operator, while background mode closes it without typing a code.  Never
+    submits more than once.
 
 ``playwright`` (default, hCaptcha board research)
     Opens Riot's web SSO sign-in page (``prod-xsso-riotgames``) with a fresh
@@ -2062,21 +2065,26 @@ def run_native_session(
     out_root: Path,
     summary: dict,
 ) -> int:
-    """Plain-Chrome (no CDP) login via OS input through riotgames.com.
+    """Plain-Chrome (no CDP) login via Windows input through riotgames.com.
 
     A CDP-controlled browser always triggers hCaptcha's visible challenge and
     Riot answers ``auth_failure`` even for valid credentials.  This path
     launches system Chrome exactly like a user would (dedicated persistent
     profile, no automation flags), opens ``https://www.riotgames.com/en``,
-    clicks the homepage Sign In button, types the credentials with real OS
-    input only while the window is foreground, and clicks the form's Sign In
-    button exactly once.  The main-site web SSO flow normally returns to the
-    Riot homepage logged in without an emailed-code prompt (exit 0).  If Riot
-    still shows the emailed-code verification screen, the runner stops there
-    (exit 8) and leaves that window open for the operator.  Never retries.
+    clicks the homepage Sign In button, enters the credentials through Windows
+    input, and clicks the form's Sign In button exactly once.  With
+    ``--background`` Chrome is confined to a private hidden desktop and driven
+    with trusted posted window messages, so the user's foreground app and
+    cursor are never disturbed.  The main-site web SSO flow normally returns
+    to the Riot homepage logged in without an emailed-code prompt (exit 0).
+    If Riot still shows the emailed-code verification screen, the runner stops
+    there (exit 8); only foreground mode leaves that window open.  Never
+    retries.
     """
+    background = bool(getattr(args, "background", False))
     summary["engine"] = "native"
     summary["profile"] = "persistent"
+    summary["background"] = background
     if getattr(args, "fresh_profile", False):
         summary.update(
             {
@@ -2116,6 +2124,7 @@ def run_native_session(
             out_root,
             chrome_path=CHROME,
             window_timeout=form_timeout,
+            background=background,
         )
         if not chrome.wait_for_title(RIOT_HOME_TITLE, timeout=form_timeout):
             _native_snapshot(chrome, "native_loaded.png", redact)
@@ -2352,6 +2361,14 @@ def run_native_session(
             summary["pid"] = int(chrome.pid)
             summary["error"] = "email verification required"
             summary["exit_code"] = EXIT_VERIFICATION_REQUIRED
+            if background:
+                print(
+                    "Verification Required reached; background login stopped "
+                    "without entering a code (run --native without --background "
+                    "if interactive verification is needed)",
+                    flush=True,
+                )
+                return EXIT_VERIFICATION_REQUIRED
             leave_open = True
             print(
                 "Verification Required reached; Chrome left open for the "
@@ -2409,10 +2426,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help=(
             "log in via riotgames.com/en Sign In with a plain Chrome window "
-            "driven by OS-level input (no Playwright/CDP); hCaptcha passes "
-            "invisibly and the main-site flow normally logs in without OTP "
-            "(falls back to stopping at Riot's emailed-code screen). Windows "
-            "only; needs --submit to type credentials and submit once."
+            "(no Playwright/CDP); hCaptcha passes invisibly and the main-site "
+            "flow normally logs in without OTP. Use --background to confine "
+            "Chrome to an isolated hidden desktop with no focus/cursor change. "
+            "Windows only; needs --submit to type credentials and submit once."
+        ),
+    )
+    parser.add_argument(
+        "--background",
+        action="store_true",
+        help=(
+            "with --native, run plain Chrome on an isolated hidden Windows "
+            "desktop so login never steals foreground focus, moves the cursor "
+            "or appears on screen; uses PrintWindow diagnostics and closes "
+            "automatically (OTP fallback stops without opening a visible window)"
         ),
     )
     parser.add_argument("--headed", action="store_true", help="show the browser")
@@ -2422,8 +2449,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "dedicated persistent Chrome profile directory (keeps Riot "
             "device-trust cookies between runs; defaults to "
-            "%LOCALAPPDATA%\\steamgen\\riot-profile for Playwright and "
-            "%LOCALAPPDATA%\\steamgen\\riot-profile-native for --native)"
+            "%%LOCALAPPDATA%%\\steamgen\\riot-profile for Playwright and "
+            "%%LOCALAPPDATA%%\\steamgen\\riot-profile-native for --native)"
         ),
     )
     parser.add_argument(
@@ -2486,6 +2513,12 @@ def run_session(args: argparse.Namespace) -> tuple[int, dict]:
     if not user or not password:
         print("set RIOT_USER and RIOT_PASS (values are never logged)", flush=True)
         return EXIT_NO_CREDENTIALS, {"error": "missing credentials"}
+    if getattr(args, "background", False) and not getattr(args, "native", False):
+        print("--background requires --native", flush=True)
+        return EXIT_ERROR, {
+            "error": "--background requires --native",
+            "exit_code": EXIT_ERROR,
+        }
 
     stamp = time.strftime("%Y%m%d_%H%M%S")
     out_root = Path(args.out) if args.out else ARTIFACT_ROOT / stamp
