@@ -3133,6 +3133,32 @@ def test_native_profile_has_auth_session_reads_only_cookie_metadata(
     assert nc.profile_has_auth_session(tmp_path / "missing-profile") is False
 
 
+def test_native_background_re_resolves_render_widget_after_navigation(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot import native_chrome as nc
+
+    live = {1}
+
+    class _User32:
+        @staticmethod
+        def IsWindow(hwnd):
+            return hwnd in live
+
+    monkeypatch.setattr(nc, "WINDOWS", True)
+    monkeypatch.setattr(nc, "user32", _User32)
+    monkeypatch.setattr(nc, "_find_render_widget", lambda hwnd: 3 if hwnd == 1 else None)
+    chrome = nc.NativeChrome(
+        100, 1, tmp_path / "p", tmp_path / "o", background=True, render_hwnd=2
+    )
+    assert chrome.render_hwnd == 2
+    # Navigation replaced the render widget; _render_target picks the new one.
+    assert chrome._render_target() == 3
+    assert chrome.render_hwnd == 3
+    live.clear()
+    assert chrome._render_target() is None
+
+
 def test_native_rejects_fresh_profile_without_launching(tmp_path, monkeypatch):
     import steamgen.riot.runner as rr
 

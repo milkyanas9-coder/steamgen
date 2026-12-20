@@ -850,14 +850,19 @@ class NativeChrome:
                 return False
             time.sleep(max(0.05, min(poll, remaining)))
 
+    def _render_target(self) -> int | None:
+        """Resolve the live render widget; Chrome recreates it on navigation."""
+        if not (WINDOWS and self.hwnd and user32.IsWindow(self.hwnd)):
+            return None
+        target = _find_render_widget(self.hwnd)
+        if not target and self.render_hwnd and user32.IsWindow(self.render_hwnd):
+            target = self.render_hwnd
+        self.render_hwnd = target
+        return target
+
     def focus(self) -> bool:
         if self.background:
-            ready = bool(
-                WINDOWS
-                and user32.IsWindow(self.hwnd)
-                and self.render_hwnd
-                and user32.IsWindow(self.render_hwnd)
-            )
+            ready = bool(WINDOWS and user32.IsWindow(self.hwnd) and self._render_target())
             if ready:
                 # Let the newly painted page settle before the first click.
                 time.sleep(0.8)
@@ -866,25 +871,27 @@ class NativeChrome:
 
     def click_ref(self, ix: float, iy: float) -> bool:
         if self.background:
-            if not (WINDOWS and self.render_hwnd and user32.IsWindow(self.render_hwnd)):
+            target = self._render_target()
+            if not target:
                 return False
             sx, sy = to_screen(ix, iy, window_rect(self.hwnd))
-            cleft, ctop, cw, ch = window_rect(self.render_hwnd)
+            cleft, ctop, cw, ch = window_rect(target)
             cx, cy = sx - cleft, sy - ctop
             if not (0 <= cx < cw and 0 <= cy < ch):
                 raise ValueError(
                     f"background click outside render widget: {(cx, cy)} not in {(cw, ch)}"
                 )
-            ok = _post_click_message(self.render_hwnd, cx, cy)
+            ok = _post_click_message(target, cx, cy)
             return bool(ok and user32.IsWindow(self.hwnd))
         x, y = to_screen(ix, iy, window_rect(self.hwnd))
         return click_checked(self.hwnd, x, y)
 
     def type_text(self, text: str) -> bool:
         if self.background:
+            target = self._render_target()
             return bool(
-                self.render_hwnd
-                and _post_text_messages(self.render_hwnd, text)
+                target
+                and _post_text_messages(target, text)
                 and user32.IsWindow(self.hwnd)
             )
         return type_text_checked(self.hwnd, text)
