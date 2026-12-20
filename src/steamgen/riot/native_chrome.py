@@ -1117,6 +1117,23 @@ class NativeChrome:
         if not (WINDOWS and self.hwnd):
             return False
         deadline = time.time() + max(0.0, timeout)
+        debug = os.environ.get("STEAMGEN_DEBUG") == "1"
+        if debug:
+            banner_controls = [
+                (ctype, name, rect)
+                for ctype, name, rect, _el in self._uia_controls()
+                if any(
+                    key in name
+                    for key in (
+                        "consent",
+                        "cookie",
+                        "privacy",
+                        "close",
+                        "manage preferences",
+                    )
+                )
+            ]
+            print(f"[debug] banner controls={banner_controls}", flush=True)
         while True:
             for _ct, name, rect, _el in self._uia_controls((UIA_BUTTON,)):
                 if "close this consent banner" in name or (
@@ -1293,7 +1310,9 @@ class NativeChrome:
         button on small viewports), then clicks an uncovered point inside the
         Sign In button rectangle.
         """
-        self.dismiss_consent_banner(timeout=min(1.0, timeout))
+        dismissed = self.dismiss_consent_banner(timeout=min(1.0, timeout))
+        if os.environ.get("STEAMGEN_DEBUG") == "1":
+            print(f"[debug] dismissed_consent={dismissed}", flush=True)
         found = self._wait_for_visible_control(
             ("sign in", "signin", "log in"), (UIA_BUTTON,), timeout=timeout
         )
