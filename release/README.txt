@@ -19,7 +19,8 @@ accounts. Each account has its own dedicated Chrome profile under:
 so sessions from different accounts do not collide. Run artifacts (screenshots
 with credential fields redacted, summary.json) are saved per account under
 "artifacts\runs\riot_gui\<timestamp>\account_01", "account_02", ... in the
-repo. The console prints a summary at the end. Exit code is 0 only when every
+repo. The console prints live stats after every account (Working, 2FA, Bad
+credentials, Other) plus a final summary. Exit code is 0 only when every
 account succeeded.
 
 You can also skip the picker by passing a file path:

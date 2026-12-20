@@ -92,6 +92,19 @@ def test_mask_user_hides_most_of_account_name():
     assert cli.mask_user("x") == "***"
 
 
+def test_stats_line_and_outcome_counting():
+    stats = cli._empty_stats()
+    assert cli._stats_line(stats) == (
+        "Stats: Working:0  2FA:0  Bad credentials:0  Other:0"
+    )
+    for code in (0, 0, 8, 7, 1):
+        cli._record_stat(stats, code)
+    assert stats == {"working": 2, "twofa": 1, "bad": 1, "other": 1}
+    assert cli._stats_line(stats) == (
+        "Stats: Working:2  2FA:1  Bad credentials:1  Other:1"
+    )
+
+
 def test_profile_dir_for_is_deterministic_and_not_raw_username(
     tmp_path, monkeypatch
 ):
@@ -156,6 +169,8 @@ def test_main_picker_processes_multiple_accounts(tmp_path, monkeypatch):
     creds.write_text(
         "dummy-user:dummy-pass-123\n"
         "second-user:second-pass-456\n"
+        "third-user:third-pass-789\n"
+        "fourth-user:fourth-pass-111\n"
         "# trailing comment\n",
         encoding="utf-8",
     )
@@ -167,7 +182,12 @@ def test_main_picker_processes_multiple_accounts(tmp_path, monkeypatch):
 
     def fake_run(user, password, out_dir, profile_dir=None):
         calls.append((user, password, out_dir, profile_dir))
-        return (0, "ok") if user == "dummy-user" else (7, "rejected")
+        return {
+            "dummy-user": (0, "ok"),
+            "second-user": (7, "rejected"),
+            "third-user": (8, "verification required"),
+            "fourth-user": (1, "error"),
+        }[user]
 
     monkeypatch.setattr(cli, "choose_credentials_file", fake_pick)
     monkeypatch.setattr(cli, "make_run_dir", lambda: out_root)
@@ -182,23 +202,36 @@ def test_main_picker_processes_multiple_accounts(tmp_path, monkeypatch):
         cli.sys.stdout = old
     output = buf.getvalue()
     assert code == 7
-    assert len(calls) == 2
+    assert len(calls) == 4
     assert calls[0][0] == "dummy-user"
     assert calls[0][1] == "dummy-pass-123"
     assert calls[0][2] == out_root / "account_01"
     assert calls[1][0] == "second-user"
     assert calls[1][1] == "second-pass-456"
     assert calls[1][2] == out_root / "account_02"
+    assert calls[2][2] == out_root / "account_03"
+    assert calls[3][2] == out_root / "account_04"
     assert calls[0][3] != calls[1][3]
     assert "choose your riot account credentials" in output.lower()
-    assert "account 1/2" in output.lower()
-    assert "account 2/2" in output.lower()
+    assert "account 1/4" in output.lower()
+    assert "account 4/4" in output.lower()
     assert "summary" in output.lower()
-    assert "processed 2 account(s): 1 succeeded" in output.lower()
+    assert output.count(
+        "Stats: Working:1  2FA:1  Bad credentials:1  Other:1"
+    ) == 2
+    assert "Stats: Working:0  2FA:0  Bad credentials:0  Other:0" in output
+    assert "Stats: Working:1  2FA:0  Bad credentials:0  Other:0" in output
+    assert "Stats: Working:1  2FA:0  Bad credentials:1  Other:0" in output
+    assert "Stats: Working:1  2FA:1  Bad credentials:1  Other:0" in output
+    assert "processed 4 account(s): 1 succeeded" in output.lower()
     assert "dummy-pass-123" not in output
     assert "second-pass-456" not in output
+    assert "third-pass-789" not in output
+    assert "fourth-pass-111" not in output
     assert "dummy-user" not in output
     assert "second-user" not in output
+    assert "third-user" not in output
+    assert "fourth-user" not in output
 
 
 def test_main_cancel_picker_exits_cleanly(monkeypatch):

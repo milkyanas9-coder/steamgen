@@ -231,15 +231,37 @@ def run_login(
 
 def _result_line(code: int) -> str:
     if code == 0:
-        return "Result: login succeeded - Riot session stored in the dedicated profile."
+        return "Result: working - login succeeded, Riot session stored in the dedicated profile."
     if code == 7:
-        return "Result: login failed (exit 7)."
+        return "Result: bad credentials (exit 7)."
     if code == 8:
         return (
-            "Result: Riot requires email verification (exit 8); no code was "
+            "Result: 2FA / email verification required (exit 8); no code was "
             "entered or bypassed."
         )
-    return f"Result: finished with exit code {code}."
+    return f"Result: other error (exit {code})."
+
+
+def _empty_stats() -> dict[str, int]:
+    return {"working": 0, "twofa": 0, "bad": 0, "other": 0}
+
+
+def _record_stat(stats: dict[str, int], code: int) -> None:
+    if code == 0:
+        stats["working"] += 1
+    elif code == 8:
+        stats["twofa"] += 1
+    elif code == 7:
+        stats["bad"] += 1
+    else:
+        stats["other"] += 1
+
+
+def _stats_line(stats: dict[str, int]) -> str:
+    return (
+        f"Stats: Working:{stats['working']}  2FA:{stats['twofa']}  "
+        f"Bad credentials:{stats['bad']}  Other:{stats['other']}"
+    )
 
 
 def _self_check(extra: list[str]) -> int:
@@ -316,14 +338,21 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Artifacts: {out_root}", flush=True)
 
     results: list[tuple[int, str, int]] = []
+    stats = _empty_stats()
     total = len(accounts)
+    print(_stats_line(stats), flush=True)
     for idx, (user, password) in enumerate(accounts, 1):
         account_out = out_root / f"account_{idx:02d}"
         try:
             account_out.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            print(f"\nAccount {idx}/{total}: could not create artifacts: {exc}", flush=True)
+            print(
+                f"\nAccount {idx}/{total}: could not create artifacts: {exc}",
+                flush=True,
+            )
+            _record_stat(stats, 1)
             results.append((idx, user, 1))
+            print(_stats_line(stats), flush=True)
             continue
         profile_dir = profile_dir_for(user)
         print(f"\nAccount {idx}/{total} ({mask_user(user)})", flush=True)
@@ -332,21 +361,24 @@ def main(argv: list[str] | None = None) -> int:
         if text.strip():
             print(text.rstrip(), flush=True)
         print(_result_line(code), flush=True)
+        _record_stat(stats, code)
+        print(_stats_line(stats), flush=True)
         results.append((idx, user, code))
         user = password = ""
 
     print("\nSummary:", flush=True)
     for idx, user, code in results:
         if code == 0:
-            status = "SUCCESS"
+            status = "WORKING"
         elif code == 7:
-            status = "FAILED (login rejected)"
+            status = "BAD CREDENTIALS"
         elif code == 8:
-            status = "EMAIL VERIFICATION REQUIRED (not entered)"
+            status = "2FA REQUIRED (not entered)"
         else:
-            status = f"EXIT {code}"
+            status = f"OTHER (exit {code})"
         print(f"  {idx}. {mask_user(user)}: {status}", flush=True)
-    succeeded = sum(1 for _, _, code in results if code == 0)
+    print(_stats_line(stats), flush=True)
+    succeeded = stats["working"]
     print(f"Processed {len(results)} account(s): {succeeded} succeeded.", flush=True)
 
     final_code = 0
