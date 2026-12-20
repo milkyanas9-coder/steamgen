@@ -3339,6 +3339,11 @@ def test_native_lean_chrome_flags_and_background_variants():
     foreground = nc.chrome_launch_flags(background=False)
     background = nc.chrome_launch_flags(background=True)
     assert foreground == ["--start-maximized", *nc.LEAN_CHROME_FLAGS]
+    assert any(
+        flag.startswith("--disable-features=")
+        and "NetworkServiceSandbox" in flag
+        for flag in foreground
+    )
     assert background == [
         "--start-maximized",
         *nc.LEAN_CHROME_FLAGS,

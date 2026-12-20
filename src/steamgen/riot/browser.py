@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import tempfile
 import time
@@ -280,10 +281,15 @@ def install_portable_browser(
             f"could not read Chrome for Testing metadata: {type(exc).__name__}"
         ) from exc
 
-    with tempfile.TemporaryDirectory(prefix="cft-", dir=str(base)) as temp:
-        temp_dir = Path(temp)
-        archive_path = temp_dir / "chrome-win64.zip"
-        extract_dir = temp_dir / "extract"
+    # Use a plain directory created under ``base`` instead of
+    # ``tempfile.TemporaryDirectory``: on Windows the latter applies a
+    # restricted ACL (OWNER RIGHTS only), which survives ``os.replace`` and
+    # prevents Chrome's sandboxed child processes from reading chrome.exe.
+    staging = base / f".install-{os.getpid()}-{secrets.token_hex(4)}"
+    try:
+        staging.mkdir(parents=False, exist_ok=False)
+        archive_path = staging / "chrome-win64.zip"
+        extract_dir = staging / "extract"
         try:
             _download_file(download_url, archive_path)
             _safe_extract_zip(archive_path, extract_dir)
@@ -305,6 +311,8 @@ def install_portable_browser(
         if final_dir.exists():
             shutil.rmtree(final_dir, ignore_errors=False)
         os.replace(source_dir, final_dir)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
     _write_json_atomic(
         base / "browser.json",

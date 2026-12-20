@@ -105,6 +105,7 @@ def test_install_portable_browser_downloads_extracts_and_marks(
     assert (exe.parent / "resources.pak").read_bytes() == b"fake resources"
     marker = json.loads((tmp_path / "browser" / "browser.json").read_text())
     assert marker["version"] == "159.0.8154.59"
+    assert not list((tmp_path / "browser").glob(".install-*"))
     assert any("Installing portable Chrome" in line for line in logs)
     assert any("installed" in line for line in logs)
 

@@ -79,7 +79,7 @@ LEAN_CHROME_FLAGS = (
     "--disable-search-engine-choice-screen",
     "--disable-features=Translate,MediaRouter,OptimizationHints,"
     "InterestFeedContentSuggestions,AutofillServerCommunication,"
-    "PasswordLeakDetection,PrivacySandboxSettings4",
+    "PasswordLeakDetection,PrivacySandboxSettings4,NetworkServiceSandbox",
 )
 
 BACKGROUND_CHROME_FLAGS = (
