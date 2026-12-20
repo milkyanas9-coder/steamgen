@@ -156,6 +156,16 @@ AUTH_COOKIE_NAMES = (
 # TLS/network traffic.  Only Text controls are read, never edit-field values.
 UIA_TREE_SCOPE_DESCENDANTS = 4
 
+# UIA control type ids used to locate visible page controls by name instead of
+# relying on reference-window pixel coordinates.
+UIA_BUTTON = 50000
+UIA_CHECKBOX = 50002
+UIA_EDIT = 50004
+UIA_HYPERLINK = 50005
+UIA_IMAGE = 50006
+UIA_TEXT = 50020
+UIA_GROUP = 50026
+
 # Riot's inline rejection message.  Keep this specific: a generic page error
 # must not be reported as bad credentials.
 BAD_CREDENTIAL_MARKERS = (
@@ -991,6 +1001,237 @@ class NativeChrome:
         except Exception:  # noqa: BLE001
             return []
 
+    def _uia_controls(self, control_types=None) -> list[tuple]:
+        """Return ``(control_type, normalized_name, screen_rect, element)``."""
+        if not (WINDOWS and self.hwnd):
+            return []
+        uia = self._init_uia()
+        if uia is None or self._uia_module is None:
+            return []
+        root = self._uia_render_root()
+        if root is None:
+            return []
+        try:
+            found = root.FindAll(
+                UIA_TREE_SCOPE_DESCENDANTS, uia.CreateTrueCondition()
+            )
+        except Exception:  # noqa: BLE001
+            return []
+        if found is None:
+            return []
+        allowed = set(control_types) if control_types else None
+        controls: list[tuple] = []
+        for index in range(found.Length):
+            try:
+                element = found.GetElement(index)
+                if element is None:
+                    continue
+                ctype = int(element.CurrentControlType)
+                if allowed is not None and ctype not in allowed:
+                    continue
+                name = " ".join(str(element.CurrentName or "").split()).lower()
+                br = element.CurrentBoundingRectangle
+                rect = (
+                    int(br.left),
+                    int(br.top),
+                    int(br.right),
+                    int(br.bottom),
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            if rect[2] <= rect[0] or rect[3] <= rect[1]:
+                continue
+            controls.append((ctype, name, rect, element))
+        return controls
+
+    def _find_visible_control(self, names, control_types=None):
+        """Find a named UIA control whose center is inside the render widget."""
+        wanted = {str(name).strip().lower() for name in names}
+        target = self._render_target()
+        if not target:
+            return None
+        try:
+            rleft, rtop, rw, rh = window_rect(target)
+        except Exception:  # noqa: BLE001
+            return None
+        for _ctype, name, rect, element in self._uia_controls(control_types):
+            if name not in wanted:
+                continue
+            cx = (rect[0] + rect[2]) // 2
+            cy = (rect[1] + rect[3]) // 2
+            if rleft <= cx < rleft + rw and rtop <= cy < rtop + rh:
+                return element, rect
+        return None
+
+    def _wait_for_visible_control(
+        self,
+        names,
+        control_types=None,
+        *,
+        timeout: float = 5.0,
+        poll: float = 0.12,
+    ):
+        deadline = time.time() + max(0.0, timeout)
+        while True:
+            found = self._find_visible_control(names, control_types)
+            if found is not None:
+                return found
+            if self._uia_disabled:
+                return None
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return None
+            time.sleep(max(0.05, min(poll, remaining)))
+
+    def _click_control_rect(self, rect) -> bool:
+        """Click the center of a screen-space control rectangle."""
+        if not (WINDOWS and rect):
+            return False
+        sx = (int(rect[0]) + int(rect[2])) // 2
+        sy = (int(rect[1]) + int(rect[3])) // 2
+        if self.background:
+            target = self._render_target()
+            if not target:
+                return False
+            rleft, rtop, rw, rh = window_rect(target)
+            cx, cy = sx - rleft, sy - rtop
+            if not (0 <= cx < rw and 0 <= cy < rh):
+                return False
+            ok = _post_click_message(target, cx, cy)
+            return bool(ok and user32.IsWindow(self.hwnd))
+        return click_checked(self.hwnd, sx, sy)
+
+    def click_home_signin(self, *, timeout: float = 10.0) -> bool:
+        """Open Riot's Sign In page, using the header link or mobile menu."""
+        sign_names = ("sign in", "signin", "log in")
+        sign_types = (UIA_BUTTON, UIA_HYPERLINK)
+        burger_names = ("burgernav", "burgernavclose")
+        burger_types = (UIA_IMAGE, UIA_GROUP, UIA_BUTTON)
+        deadline = time.time() + max(0.5, timeout)
+        while True:
+            found = self._find_visible_control(sign_names, sign_types)
+            if found is not None:
+                return self._click_control_rect(found[1])
+            burger = self._find_visible_control(burger_names, burger_types)
+            if burger is not None:
+                if not self._click_control_rect(burger[1]):
+                    return False
+                menu_sign = self._wait_for_visible_control(
+                    sign_names,
+                    sign_types,
+                    timeout=max(1.0, deadline - time.time()),
+                    poll=0.1,
+                )
+                if menu_sign is None:
+                    return False
+                return self._click_control_rect(menu_sign[1])
+            if self._uia_disabled:
+                return self.click_ref(*COORD_SIGNIN)
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return False
+            time.sleep(max(0.05, min(0.12, remaining)))
+
+    def _edit_choices(self):
+        """Return UIA edit controls with their screen rectangles."""
+        if not (WINDOWS and self.hwnd):
+            return None
+        uia = self._init_uia()
+        if (
+            uia is None
+            or self._uia_module is None
+            or self._uia_edit_condition is None
+        ):
+            return None
+        root = self._uia_render_root()
+        if root is None:
+            return []
+        try:
+            found = root.FindAll(
+                UIA_TREE_SCOPE_DESCENDANTS, self._uia_edit_condition
+            )
+            if found is None:
+                return []
+            edits: list[tuple] = []
+            for index in range(found.Length):
+                try:
+                    element = found.GetElement(index)
+                    if element is None:
+                        continue
+                    is_password = bool(element.CurrentIsPassword)
+                    name = str(element.CurrentName or "").lower()
+                    br = element.CurrentBoundingRectangle
+                    rect = (
+                        int(br.left),
+                        int(br.top),
+                        int(br.right),
+                        int(br.bottom),
+                    )
+                except Exception:  # noqa: BLE001
+                    continue
+                edits.append((element, is_password, name, rect))
+            return edits
+        except Exception:  # noqa: BLE001
+            return []
+
+    @staticmethod
+    def _choose_edit(edits, label: str):
+        want_password = str(label).lower() == "password"
+        for element, is_password, name, rect in edits:
+            if want_password and (is_password or "password" in name):
+                return element, is_password, name, rect
+            if (
+                not want_password
+                and not is_password
+                and ("username" in name or "email" in name)
+            ):
+                return element, is_password, name, rect
+        if len(edits) >= 2:
+            return edits[1 if want_password else 0]
+        return None
+
+    def click_field(self, label: str, *, timeout: float = 5.0) -> bool:
+        """Click the username/password field using its live UIA rectangle."""
+        deadline = time.time() + max(0.0, timeout)
+        while True:
+            edits = self._edit_choices()
+            if edits is None:
+                coord = (
+                    COORD_PASSWORD
+                    if str(label).lower() == "password"
+                    else COORD_USERNAME
+                )
+                return self.click_ref(*coord)
+            chosen = self._choose_edit(edits, label)
+            if chosen is not None:
+                return self._click_control_rect(chosen[3])
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return False
+            time.sleep(max(0.05, min(0.12, remaining)))
+
+    def click_remember(self, *, timeout: float = 5.0) -> bool:
+        """Toggle 'Stay signed in' using its live UIA rectangle."""
+        found = self._wait_for_visible_control(
+            ("stay signed in",), (UIA_CHECKBOX,), timeout=timeout
+        )
+        if found is None:
+            if self._uia_disabled:
+                return self.click_ref(*COORD_REMEMBER)
+            return False
+        return self._click_control_rect(found[1])
+
+    def click_submit(self, *, timeout: float = 5.0) -> bool:
+        """Click the Sign In button using its live UIA rectangle."""
+        found = self._wait_for_visible_control(
+            ("sign in", "signin", "log in"), (UIA_BUTTON,), timeout=timeout
+        )
+        if found is None:
+            if self._uia_disabled:
+                return self.click_ref(*COORD_SUBMIT)
+            return False
+        return self._click_control_rect(found[1])
+
     def fill_text_field(self, label: str, text: str) -> bool | None:
         """Set the username/password field atomically via UI Automation.
 
@@ -1007,44 +1248,17 @@ class NativeChrome:
             or self._uia_edit_condition is None
         ):
             return None
-        root = self._uia_render_root()
-        if root is None:
+        edits = self._edit_choices()
+        if edits is None:
+            return None
+        if not edits:
             return False
+        chosen = self._choose_edit(edits, label)
+        if chosen is None:
+            return False
+        element = chosen[0]
         try:
-            found = root.FindAll(
-                UIA_TREE_SCOPE_DESCENDANTS, self._uia_edit_condition
-            )
-            if found is None:
-                return False
-            want_password = label.lower() == "password"
-            edits = []
-            for index in range(found.Length):
-                try:
-                    element = found.GetElement(index)
-                    if element is None:
-                        continue
-                    is_password = bool(element.CurrentIsPassword)
-                    name = str(element.CurrentName or "").lower()
-                except Exception:  # noqa: BLE001
-                    continue
-                edits.append((element, is_password, name))
-            chosen = None
-            for element, is_password, name in edits:
-                if want_password and (is_password or "password" in name):
-                    chosen = element
-                    break
-                if (
-                    not want_password
-                    and not is_password
-                    and ("username" in name or "email" in name)
-                ):
-                    chosen = element
-                    break
-            if chosen is None and len(edits) >= 2:
-                chosen = edits[1 if want_password else 0][0]
-            if chosen is None:
-                return False
-            pattern = chosen.GetCurrentPattern(
+            pattern = element.GetCurrentPattern(
                 self._uia_module.UIA_ValuePatternId
             )
             value_pattern = pattern.QueryInterface(
@@ -1057,7 +1271,7 @@ class NativeChrome:
                     current = str(value_pattern.CurrentValue)
                 except Exception:  # noqa: BLE001
                     current = ""
-                if want_password:
+                if str(label).lower() == "password":
                     if len(current) == len(str(text)):
                         return True
                 elif current == str(text):
@@ -1173,10 +1387,18 @@ class NativeChrome:
         return total > 0 and (red / total) >= 0.25
 
     def wait_for_signin_button(self, *, timeout: float = 25.0, poll: float = 0.15) -> bool:
-        """Wait until the riotgames.com homepage has painted its SIGN IN button."""
+        """Wait until the Riot homepage exposes its Sign In entry point.
+
+        On wide layouts that is the red header link; on narrow layouts (such as
+        a 1024px runner desktop) it is the hamburger menu that opens the link.
+        """
         deadline = time.time() + max(0.0, timeout)
+        names = ("sign in", "signin", "log in", "burgernav")
+        types = (UIA_BUTTON, UIA_HYPERLINK, UIA_IMAGE, UIA_GROUP)
         while True:
-            if self._signin_button_visible():
+            if self._find_visible_control(names, types) is not None:
+                return True
+            if self._uia_disabled and self._signin_button_visible():
                 return True
             remaining = deadline - time.time()
             if remaining <= 0:
@@ -1268,6 +1490,29 @@ class NativeChrome:
                 x2 = int(box[2] * (w / REF_SIZE[0]))
                 y2 = int(box[3] * (h / REF_SIZE[1]))
                 draw.rectangle([x1, y1, x2, y2], fill=(60, 60, 60))
+            _, win_top, win_w, win_h = window_rect(self.hwnd)
+            reference_geometry = (
+                abs(win_w - REF_SIZE[0]) <= 32
+                and abs(win_h - REF_SIZE[1]) <= 32
+            )
+            if not reference_geometry:
+                # Small/responsive layouts move the form outside the reference
+                # band.  Redact the live edit-field rectangles (and a
+                # full-width band around them) so credentials can never leak
+                # into a saved snapshot.
+                edits = self._edit_choices() or []
+                rects = [edit[3] for edit in edits if edit and edit[3]]
+                if rects:
+                    top = min(rect[1] for rect in rects)
+                    bottom = max(rect[3] for rect in rects)
+                    band_y1 = max(0, top - win_top - 24)
+                    band_y2 = min(h, bottom - win_top + 24)
+                    draw.rectangle([0, band_y1, w, band_y2], fill=(60, 60, 60))
+                else:
+                    draw.rectangle(
+                        [0, int(h * 0.15), w, int(h * 0.85)],
+                        fill=(60, 60, 60),
+                    )
         out = self.out_dir / name
         try:
             img.save(out)

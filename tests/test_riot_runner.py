@@ -2722,6 +2722,27 @@ class FakeNativeChrome:
             return False
         return True
 
+    def click_home_signin(self, *, timeout=10.0):
+        from steamgen.riot.native_chrome import COORD_SIGNIN
+
+        return self.click_ref(*COORD_SIGNIN)
+
+    def click_field(self, label, *, timeout=5.0):
+        from steamgen.riot.native_chrome import COORD_PASSWORD, COORD_USERNAME
+
+        coord = COORD_PASSWORD if label == "password" else COORD_USERNAME
+        return self.click_ref(*coord)
+
+    def click_remember(self, *, timeout=5.0):
+        from steamgen.riot.native_chrome import COORD_REMEMBER
+
+        return self.click_ref(*COORD_REMEMBER)
+
+    def click_submit(self, *, timeout=5.0):
+        from steamgen.riot.native_chrome import COORD_SUBMIT
+
+        return self.click_ref(*COORD_SUBMIT)
+
     def type_text(self, text):
         self.events.append(("type", text))
         self.typed.append(text)
@@ -3359,6 +3380,61 @@ def test_native_prune_profile_bloat_keeps_session_data(tmp_path):
         assert not (profile / rel).exists()
     for path in keep:
         assert path.read_bytes() == b"keep"
+
+
+def test_native_click_home_signin_uses_mobile_menu(tmp_path, monkeypatch):
+    from steamgen.riot import native_chrome as nc
+
+    chrome = nc.NativeChrome(1, 1, tmp_path / "p", tmp_path / "o")
+    burger_rect = (945, 95, 993, 143)
+    sign_rect = (541, 442, 993, 477)
+    clicks = []
+    opened = {"menu": False}
+
+    def find(names, control_types=None):
+        if "burgernav" in names:
+            return None, burger_rect
+        if "sign in" in names and opened["menu"]:
+            return None, sign_rect
+        return None
+
+    def click(rect):
+        clicks.append(rect)
+        if rect == burger_rect:
+            opened["menu"] = True
+        return True
+
+    def wait(names, control_types=None, *, timeout=5.0, poll=0.12):
+        return (None, sign_rect) if opened["menu"] else None
+
+    monkeypatch.setattr(chrome, "_find_visible_control", find)
+    monkeypatch.setattr(chrome, "_click_control_rect", click)
+    monkeypatch.setattr(chrome, "_wait_for_visible_control", wait)
+    assert chrome.click_home_signin(timeout=1.0) is True
+    assert clicks == [burger_rect, sign_rect]
+
+
+def test_native_click_submit_uses_live_uia_button(tmp_path, monkeypatch):
+    from steamgen.riot import native_chrome as nc
+
+    chrome = nc.NativeChrome(1, 1, tmp_path / "p", tmp_path / "o")
+    rect = (460, 586, 549, 674)
+    seen = []
+    monkeypatch.setattr(
+        chrome,
+        "_wait_for_visible_control",
+        lambda names, types=None, *, timeout=5.0, poll=0.12: (
+            None,
+            rect,
+        )
+        if types == (nc.UIA_BUTTON,)
+        else None,
+    )
+    monkeypatch.setattr(
+        chrome, "_click_control_rect", lambda r: seen.append(r) or True
+    )
+    assert chrome.click_submit(timeout=1.0) is True
+    assert seen == [rect]
 
 
 def test_native_background_re_resolves_render_widget_after_navigation(

@@ -105,11 +105,6 @@ from steamgen.riot.board import (
     strip_media,
 )
 from steamgen.riot.native_chrome import (
-    COORD_PASSWORD,
-    COORD_REMEMBER,
-    COORD_SIGNIN,
-    COORD_SUBMIT,
-    COORD_USERNAME,
     REDACT_FORM_BOX,
     REDACT_POPUP_BOX,
     LOGIN_ERROR_BAD_CREDENTIALS,
@@ -2212,7 +2207,7 @@ def run_native_session(
             )
             return EXIT_OK
 
-        if not chrome.click_ref(*COORD_SIGNIN):
+        if not chrome.click_home_signin(timeout=form_timeout):
             summary.update(
                 {
                     "error": (
@@ -2254,11 +2249,11 @@ def run_native_session(
         chrome.warm_uia()
         _native_snapshot(chrome, "native_ready.png", redact)
 
-        for label, coord, value in (
-            ("username", COORD_USERNAME, user),
-            ("password", COORD_PASSWORD, password),
+        for label, value in (
+            ("username", user),
+            ("password", password),
         ):
-            if not chrome.click_ref(*coord):
+            if not chrome.click_field(label, timeout=min(5.0, form_timeout)):
                 summary.update(
                     {
                         "error": (
@@ -2285,7 +2280,7 @@ def run_native_session(
                 )
                 print(summary["error"], flush=True)
                 return EXIT_ERROR
-        if not chrome.click_ref(*COORD_REMEMBER):
+        if not chrome.click_remember(timeout=min(5.0, form_timeout)):
             summary.update(
                 {
                     "error": (
@@ -2298,7 +2293,7 @@ def run_native_session(
             return EXIT_ERROR
         _native_snapshot(chrome, "native_filled.png", redact)
 
-        if not chrome.click_ref(*COORD_SUBMIT):
+        if not chrome.click_submit(timeout=min(5.0, form_timeout)):
             summary.update(
                 {
                     "error": "could not click Sign In; nothing was submitted",
