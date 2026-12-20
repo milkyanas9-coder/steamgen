@@ -226,7 +226,22 @@ $env:RIOT_USER = "..."; $env:RIOT_PASS = "..."
 # Playwright engine (default): hCaptcha board capture/planning only
 .venv\Scripts\python.exe scripts\live\riot_solve.py            # capture-only plan (default)
 .venv\Scripts\python.exe scripts\live\riot_solve.py --submit   # ONLY with operator approval
+
+# Convenience CLI launcher: opens Explorer's file picker for a credentials .txt
+release\RiotLogin.cmd
+release\RiotLogin.cmd C:\path\to\credentials.txt
 ```
+
+`release\RiotLogin.cmd` is the double-clickable console launcher for the
+background flow.  Run with no arguments, it opens the Windows file picker and
+asks the user to choose a credentials `.txt` file (`RIOT_USER=...` /
+`RIOT_PASS=...` lines, `username=` / `password=` lines, or two plain lines:
+username then password).  The chosen values are loaded into memory only,
+placed in `RIOT_USER` / `RIOT_PASS` for that run, and scrubbed from displayed
+output; the file is never modified, logged or copied.  The launcher runs
+`--native --background --submit` with the dedicated profile and artifacts under
+`artifacts\runs\riot_gui\<timestamp>`.  `release\README.txt` and
+`release\credentials.example.txt` document the format for the operator.
 
 Options: `--native` (plain-Chrome Windows login path), `--background`
 (run `--native` Chrome on an isolated hidden desktop), `--headed`,
