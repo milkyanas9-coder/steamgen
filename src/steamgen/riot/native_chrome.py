@@ -545,11 +545,11 @@ def _post_click_message(target: int, x: int, y: int) -> bool:
         return False
     lp = ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
     ok = user32.PostMessageW(target, _WM_MOUSEMOVE, 0, lp)
-    time.sleep(0.01)
+    time.sleep(0.005)
     ok = user32.PostMessageW(target, _WM_LBUTTONDOWN, _MK_LBUTTON, lp) and ok
-    time.sleep(0.03)
+    time.sleep(0.01)
     ok = user32.PostMessageW(target, _WM_LBUTTONUP, 0, lp) and ok
-    time.sleep(0.14)
+    time.sleep(0.03)
     return bool(ok)
 
 
@@ -565,7 +565,6 @@ def _post_text_messages(target: int, text: str) -> bool:
         code_unit = units[i] | (units[i + 1] << 8)
         if not user32.PostMessageW(target, _WM_CHAR, code_unit, 1):
             return False
-        time.sleep(0.01)
     return True
 
 
@@ -597,7 +596,7 @@ def ensure_foreground(hwnd: int) -> bool:
         return False
     if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
-        time.sleep(0.8)
+        time.sleep(0.2)
     if not is_foreground(hwnd):
         fg = user32.GetForegroundWindow()
         fg_tid = user32.GetWindowThreadProcessId(fg, None)
@@ -608,7 +607,7 @@ def ensure_foreground(hwnd: int) -> bool:
             user32.SetForegroundWindow(hwnd)
         finally:
             user32.AttachThreadInput(cur_tid, fg_tid, False)
-        time.sleep(0.4)
+        time.sleep(0.1)
     return is_foreground(hwnd)
 
 
@@ -617,7 +616,7 @@ def maximize_and_focus(hwnd: int) -> bool:
     if not WINDOWS or not hwnd:
         return False
     user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
-    time.sleep(0.9)
+    time.sleep(0.2)
     if not ensure_foreground(hwnd):
         return False
     _, _, w, h = window_rect(hwnd)
@@ -653,7 +652,7 @@ def _key_vk(vk: int, up: bool = False) -> None:
         dwExtraInfo=0,
     )
     _send_input(inp)
-    time.sleep(0.03)
+    time.sleep(0.005)
 
 
 def _key_unicode(ch: str, up: bool = False) -> None:
@@ -667,7 +666,7 @@ def _key_unicode(ch: str, up: bool = False) -> None:
         dwExtraInfo=0,
     )
     _send_input(inp)
-    time.sleep(0.015)
+    time.sleep(0.002)
 
 
 def click_checked(hwnd: int, x: int, y: int) -> bool:
@@ -676,11 +675,11 @@ def click_checked(hwnd: int, x: int, y: int) -> bool:
         if not ensure_foreground(hwnd):
             return False
     user32.SetCursorPos(int(x), int(y))
-    time.sleep(0.12)
+    time.sleep(0.02)
     user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
-    time.sleep(0.06)
+    time.sleep(0.01)
     user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
-    time.sleep(0.25)
+    time.sleep(0.05)
     return is_foreground(hwnd)
 
 
@@ -721,7 +720,9 @@ class NativeChrome:
         self.desktop_name = desktop_name
         self._closed = False
         self._uia = None
+        self._uia_module = None
         self._uia_condition = None
+        self._uia_edit_condition = None
         self._uia_disabled = False
 
     @classmethod
@@ -819,7 +820,7 @@ class NativeChrome:
                             found["hwnd"] = hwnd
                             found["render_hwnd"] = render_hwnd
                             return
-                    time.sleep(0.3)
+                    time.sleep(0.1)
 
             thread = threading.Thread(target=worker, daemon=True)
             thread.start()
@@ -866,7 +867,7 @@ class NativeChrome:
             hwnd = _find_chrome_window(proc.pid)
             if hwnd:
                 break
-            time.sleep(0.4)
+            time.sleep(0.15)
         if not hwnd:
             try:
                 proc.terminate()
@@ -887,14 +888,14 @@ class NativeChrome:
                 return True
             if time.time() >= deadline:
                 return False
-            time.sleep(0.1)
+            time.sleep(0.05)
 
     def wait_for_any_title(
         self,
         prefixes: tuple[str, ...] | list[str],
         *,
         timeout: float = 30.0,
-        poll: float = 0.1,
+        poll: float = 0.05,
     ) -> str | None:
         """Return the first prefix that matches the window title, or ``None``."""
         items = list(prefixes)
@@ -926,38 +927,50 @@ class NativeChrome:
             except Exception:  # noqa: BLE001
                 pass
             module = comtypes.client.GetModule("UIAutomationCore.dll")
+            self._uia_module = module
             self._uia = comtypes.client.CreateObject(module.CUIAutomation)
             self._uia_condition = self._uia.CreatePropertyCondition(
                 module.UIA_ControlTypePropertyId,
                 module.UIA_TextControlTypeId,
             )
+            self._uia_edit_condition = self._uia.CreatePropertyCondition(
+                module.UIA_ControlTypePropertyId,
+                module.UIA_EditControlTypeId,
+            )
         except Exception:  # noqa: BLE001
             # Accessibility is an optimization; the title wait still works.
             self._uia_disabled = True
             self._uia = None
+            self._uia_module = None
             self._uia_condition = None
+            self._uia_edit_condition = None
         return self._uia
 
-    def page_texts(self) -> list[str]:
-        """Return visible Text control names from Chrome's accessibility tree.
-
-        Asking the top-level window first makes Chrome turn on renderer
-        accessibility; the render widget then exposes the page's visible text.
-        """
+    def _uia_render_root(self):
+        """Return the render widget's UIA element, or ``None``."""
         if not (WINDOWS and self.hwnd):
-            return []
+            return None
         uia = self._init_uia()
-        if uia is None or self._uia_condition is None:
-            return []
+        if uia is None or self._uia_module is None:
+            return None
         try:
+            # Asking the top-level window first makes Chrome turn on renderer
+            # accessibility; the render widget then exposes the page.
             if uia.ElementFromHandle(self.hwnd) is None:
-                return []
+                return None
             target = self._render_target()
             if not target:
-                return []
-            root = uia.ElementFromHandle(target)
-            if root is None:
-                return []
+                return None
+            return uia.ElementFromHandle(target)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def page_texts(self) -> list[str]:
+        """Return visible Text control names from Chrome's accessibility tree."""
+        root = self._uia_render_root()
+        if root is None or self._uia_condition is None:
+            return []
+        try:
             found = root.FindAll(
                 UIA_TREE_SCOPE_DESCENDANTS, self._uia_condition
             )
@@ -978,6 +991,82 @@ class NativeChrome:
         except Exception:  # noqa: BLE001
             return []
 
+    def fill_text_field(self, label: str, text: str) -> bool | None:
+        """Set the username/password field atomically via UI Automation.
+
+        Returns ``True`` when the field was filled and verified, ``False`` when
+        UIA was available but the field could not be set, and ``None`` when UIA
+        is unavailable (caller may fall back to keystrokes).
+        """
+        if not (WINDOWS and self.hwnd):
+            return None
+        uia = self._init_uia()
+        if (
+            uia is None
+            or self._uia_module is None
+            or self._uia_edit_condition is None
+        ):
+            return None
+        root = self._uia_render_root()
+        if root is None:
+            return False
+        try:
+            found = root.FindAll(
+                UIA_TREE_SCOPE_DESCENDANTS, self._uia_edit_condition
+            )
+            if found is None:
+                return False
+            want_password = label.lower() == "password"
+            edits = []
+            for index in range(found.Length):
+                try:
+                    element = found.GetElement(index)
+                    if element is None:
+                        continue
+                    is_password = bool(element.CurrentIsPassword)
+                    name = str(element.CurrentName or "").lower()
+                except Exception:  # noqa: BLE001
+                    continue
+                edits.append((element, is_password, name))
+            chosen = None
+            for element, is_password, name in edits:
+                if want_password and (is_password or "password" in name):
+                    chosen = element
+                    break
+                if (
+                    not want_password
+                    and not is_password
+                    and ("username" in name or "email" in name)
+                ):
+                    chosen = element
+                    break
+            if chosen is None and len(edits) >= 2:
+                chosen = edits[1 if want_password else 0][0]
+            if chosen is None:
+                return False
+            pattern = chosen.GetCurrentPattern(
+                self._uia_module.UIA_ValuePatternId
+            )
+            value_pattern = pattern.QueryInterface(
+                self._uia_module.IUIAutomationValuePattern
+            )
+            value_pattern.SetValue(text)
+            deadline = time.time() + 0.5
+            while time.time() < deadline:
+                try:
+                    current = str(value_pattern.CurrentValue)
+                except Exception:  # noqa: BLE001
+                    current = ""
+                if want_password:
+                    if len(current) == len(str(text)):
+                        return True
+                elif current == str(text):
+                    return True
+                time.sleep(0.01)
+            return False
+        except Exception:  # noqa: BLE001
+            return False
+
     def has_bad_credentials_error(self) -> bool:
         """True when Riot's inline bad-credentials message is on screen."""
         texts = self.page_texts()
@@ -985,7 +1074,7 @@ class NativeChrome:
             return False
         return looks_like_bad_credentials(" ".join(texts))
 
-    def warm_uia(self, *, timeout: float = 2.0, poll: float = 0.2) -> bool:
+    def warm_uia(self, *, timeout: float = 1.0, poll: float = 0.1) -> bool:
         """Initialize accessibility before submit; best-effort and silent.
 
         Chrome can take a few hundred ms after navigation to expose the
@@ -1010,8 +1099,8 @@ class NativeChrome:
         prefixes: tuple[str, ...] | list[str],
         *,
         timeout: float = 30.0,
-        poll: float = 0.1,
-        uia_poll: float = 0.25,
+        poll: float = 0.05,
+        uia_poll: float = 0.15,
     ) -> tuple[str | None, str | None]:
         """Wait for a title outcome or Riot's visible rejection message.
 
@@ -1083,7 +1172,7 @@ class NativeChrome:
                 red += 1
         return total > 0 and (red / total) >= 0.25
 
-    def wait_for_signin_button(self, *, timeout: float = 25.0, poll: float = 0.25) -> bool:
+    def wait_for_signin_button(self, *, timeout: float = 25.0, poll: float = 0.15) -> bool:
         """Wait until the riotgames.com homepage has painted its SIGN IN button."""
         deadline = time.time() + max(0.0, timeout)
         while True:
@@ -1109,7 +1198,7 @@ class NativeChrome:
             ready = bool(WINDOWS and user32.IsWindow(self.hwnd) and self._render_target())
             if ready:
                 # Let the newly painted page settle before the first click.
-                time.sleep(0.45)
+                time.sleep(0.08)
             return ready
         return maximize_and_focus(self.hwnd)
 
@@ -1145,7 +1234,7 @@ class NativeChrome:
         return profile_has_auth_session(self.profile_dir)
 
     def wait_for_auth_session(
-        self, *, timeout: float = 3.0, poll: float = 0.15
+        self, *, timeout: float = 3.0, poll: float = 0.05
     ) -> bool:
         """Wait until the Riot session cookie is visible, usually <1s."""
         deadline = time.time() + max(0.0, timeout)
@@ -1200,15 +1289,15 @@ class NativeChrome:
         except Exception:  # noqa: BLE001
             pass
         # Give Chrome time to close gracefully so cookies are flushed.
-        deadline = time.time() + 5.0
+        deadline = time.time() + 1.5
         while time.time() < deadline:
             try:
                 if not user32.IsWindow(self.hwnd):
                     break
             except Exception:  # noqa: BLE001
                 break
-            time.sleep(0.1)
-        time.sleep(0.15)
+            time.sleep(0.05)
+        time.sleep(0.05)
         try:
             subprocess.run(  # noqa: S603,S607
                 ["taskkill", "/PID", str(self.pid), "/T", "/F"],
@@ -1220,7 +1309,7 @@ class NativeChrome:
         prune_profile_bloat(self.profile_dir)
         if self.desktop_handle:
             try:
-                time.sleep(0.05)
+                time.sleep(0.02)
                 user32.CloseDesktop(self.desktop_handle)
             except Exception:  # noqa: BLE001
                 pass

@@ -36,6 +36,12 @@ message: the launcher reads the visible page text through Windows accessibility
 (no CDP, no proxy, no TLS interception), then closes and reports the account as
 bad credentials.
 
+Credentials are filled in one atomic step through Chrome's accessibility
+ValuePattern instead of being typed character by character. Passwords are not
+placed on the Windows clipboard. If accessibility is unavailable, the launcher
+falls back to fast keystrokes. Focus, click, polling and close delays were also
+shortened.
+
 You can also skip the picker by passing a file path:
 
   RiotLogin.cmd C:\path\to\accounts.txt

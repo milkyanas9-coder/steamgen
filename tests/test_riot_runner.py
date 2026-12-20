@@ -2727,6 +2727,16 @@ class FakeNativeChrome:
         self.typed.append(text)
         return self._plan().get("type_ok", True)
 
+    def fill_text_field(self, label, text):
+        self.events.append(("fill", label))
+        plan = self._plan()
+        if plan.get("fill_unavailable"):
+            return None
+        if plan.get("fill_ok") is False:
+            return False
+        self.typed.append(text)
+        return True
+
     def snapshot(self, name, *, redact=()):
         self.events.append(("snapshot", name, tuple(redact)))
         return None
@@ -2812,7 +2822,7 @@ def test_native_session_signs_in_via_main_site_without_otp(tmp_path, monkeypatch
     actions = [
         e[0]
         for e in chrome.events
-        if e[0] in ("focus", "snapshot", "click", "type")
+        if e[0] in ("focus", "snapshot", "click", "fill")
     ]
     assert actions == [
         "focus",
@@ -2821,9 +2831,9 @@ def test_native_session_signs_in_via_main_site_without_otp(tmp_path, monkeypatch
         "focus",
         "snapshot",
         "click",
-        "type",
+        "fill",
         "click",
-        "type",
+        "fill",
         "click",
         "snapshot",
         "click",
@@ -2858,6 +2868,51 @@ def test_native_session_signs_in_via_main_site_without_otp(tmp_path, monkeypatch
             blob = path.read_bytes()
             assert b"dummy-pass-123" not in blob
             assert b"dummy-user" not in blob
+
+
+def test_native_falls_back_to_typing_when_uia_unavailable(tmp_path, monkeypatch):
+    from steamgen.riot.native_chrome import RIOT_HOME_TITLE
+
+    rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {
+            "titles": {RIOT_HOME_TITLE: True, "Sign in": True},
+            "signin_button": True,
+            "outcome": RIOT_HOME_TITLE,
+            "fill_unavailable": True,
+        },
+        ("--submit", "--timeout", "1"),
+    )
+    assert code == EXIT_OK
+    assert chrome.typed == ["dummy-user", "dummy-pass-123"]
+    assert [e[0] for e in chrome.events if e[0] in ("fill", "type")] == [
+        "fill",
+        "type",
+        "fill",
+        "type",
+    ]
+    assert summary["login"]["has_success"] is True
+
+
+def test_native_aborts_before_submit_when_field_fill_fails(tmp_path, monkeypatch):
+    from steamgen.riot.native_chrome import COORD_SUBMIT, RIOT_HOME_TITLE
+
+    rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {
+            "titles": {RIOT_HOME_TITLE: True, "Sign in": True},
+            "signin_button": True,
+            "outcome": RIOT_HOME_TITLE,
+            "fill_ok": False,
+        },
+        ("--submit", "--timeout", "1"),
+    )
+    assert code == EXIT_ERROR
+    assert COORD_SUBMIT not in chrome.clicks
+    assert chrome.closed is True
+    assert "could not fill" in summary["error"]
 
 
 def test_native_background_session_passes_flag_and_never_leaves_window_open(

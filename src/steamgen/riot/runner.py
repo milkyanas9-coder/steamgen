@@ -2157,7 +2157,7 @@ def run_native_session(
             # If the header still shows SIGN IN the stored session is stale,
             # so fall through to a normal single-submit login.
             if not chrome.wait_for_signin_button(timeout=min(4.0, form_timeout)):
-                time.sleep(0.2)
+                time.sleep(0.05)
                 _native_snapshot(chrome, "native_logged_in.png", redact)
                 summary["login"] = {
                     "posted": False,
@@ -2258,7 +2258,22 @@ def run_native_session(
             ("username", COORD_USERNAME, user),
             ("password", COORD_PASSWORD, password),
         ):
-            if not chrome.click_ref(*coord) or not chrome.type_text(value):
+            if not chrome.click_ref(*coord):
+                summary.update(
+                    {
+                        "error": (
+                            f"could not click the {label} field safely; "
+                            "aborted before submit"
+                        ),
+                        "exit_code": EXIT_ERROR,
+                    }
+                )
+                print(summary["error"], flush=True)
+                return EXIT_ERROR
+            filled = chrome.fill_text_field(label, value)
+            if filled is False or (
+                filled is None and not chrome.type_text(value)
+            ):
                 summary.update(
                     {
                         "error": (

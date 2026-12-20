@@ -287,11 +287,14 @@ use `--native --submit` for real sign-in.
 - **`--native --submit` (real login, Windows):** launches plain system Chrome
   (no Playwright/CDP, no automation flags) at `https://www.riotgames.com/en`
   on the dedicated native profile, waits for the header **Sign In** button,
-  clicks it, fills username/password, ticks “Stay signed in”, clicks Sign In
+  clicks it, fills username/password in one atomic accessibility step (no
+  per-character typing and no clipboard; fast keystroke fallback if
+  accessibility is unavailable), ticks “Stay signed in”, clicks Sign In
   **exactly once** and waits for Riot's SSO flow to return to the homepage.  It
   watches the window title and, through Windows UI Automation, the visible page
   text; Riot's inline bad-credentials message exits `7` immediately instead of
-  waiting for the full timeout.  It
+  waiting for the full timeout.  Focus, click, poll and close delays are kept
+  short.  It
   then closes Chrome and confirms the profile actually stored Riot's SSO
   session cookies (names/expiry only, never values) before reporting success
   with exit code `0`; credentials are never retried.  If the homepage returns
