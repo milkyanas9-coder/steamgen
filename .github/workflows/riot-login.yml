@@ -87,6 +87,8 @@ jobs:
           path: |
             artifacts/riot_combo_test_run.log
             artifacts/runs/riot_gui/**/summary.json
+            artifacts/runs/riot_gui/**/native_filled.png
+            artifacts/runs/riot_gui/**/native_after_login.png
           if-no-files-found: warn
           retention-days: 7
 

@@ -1577,9 +1577,11 @@ class NativeChrome:
         """
         items = list(prefixes)
         needles = [str(p).lower() for p in items]
-        deadline = time.time() + max(0.0, timeout)
+        started = time.time()
+        deadline = started + max(0.0, timeout)
         next_uia = 0.0
         debug = os.environ.get("STEAMGEN_DEBUG") == "1"
+        next_debug = 0.0
         last_debug_title = None
         while True:
             raw_title = self.title()
@@ -1591,6 +1593,38 @@ class NativeChrome:
                 if title.startswith(needle):
                     return prefix, None
             now = time.time()
+            if debug and now >= next_debug:
+                texts = self.page_texts()
+                lowered = " ".join(texts).lower()
+                hits = [
+                    word
+                    for word in (
+                        "captcha",
+                        "human",
+                        "verify",
+                        "challenge",
+                        "skip",
+                        "accept",
+                        "reject",
+                        "incorrect",
+                        "error",
+                        "try again",
+                        "too many",
+                        "locked",
+                        "suspended",
+                    )
+                    if word in lowered
+                ]
+                try:
+                    enabled = self.submit_button_enabled()
+                except Exception:  # noqa: BLE001
+                    enabled = "err"
+                print(
+                    f"[debug] wait t={now - started:.2f}s enabled={enabled} "
+                    f"texts={len(texts)} hits={hits}",
+                    flush=True,
+                )
+                next_debug = now + 0.5
             if now >= next_uia:
                 if self.has_bad_credentials_error():
                     return None, LOGIN_ERROR_BAD_CREDENTIALS
