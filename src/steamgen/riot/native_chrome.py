@@ -1089,12 +1089,24 @@ class NativeChrome:
             return False
         sx = (int(rect[0]) + int(rect[2])) // 2
         sy = (int(rect[1]) + int(rect[3])) // 2
+        if os.environ.get("STEAMGEN_DEBUG") == "1":
+            print(
+                f"[debug] click rect={tuple(rect)} screen=({sx},{sy}) "
+                f"background={self.background}",
+                flush=True,
+            )
         if self.background:
             target = self._render_target()
             if not target:
                 return False
             rleft, rtop, rw, rh = window_rect(target)
             cx, cy = sx - rleft, sy - rtop
+            if os.environ.get("STEAMGEN_DEBUG") == "1":
+                print(
+                    f"[debug] render=({rleft},{rtop},{rw},{rh}) "
+                    f"client=({cx},{cy})",
+                    flush=True,
+                )
             if not (0 <= cx < rw and 0 <= cy < rh):
                 return False
             ok = _post_click_message(target, cx, cy)
@@ -1230,6 +1242,18 @@ class NativeChrome:
             if self._uia_disabled:
                 return self.click_ref(*COORD_SUBMIT)
             return False
+        if os.environ.get("STEAMGEN_DEBUG") == "1":
+            related = [
+                (name, rect)
+                for _ct, name, rect, _el in self._uia_controls(
+                    (UIA_BUTTON, UIA_HYPERLINK)
+                )
+                if any(
+                    key in name
+                    for key in ("sign in", "privacy", "terms", "cookie")
+                )
+            ]
+            print(f"[debug] submit controls={related}", flush=True)
         return self._click_control_rect(found[1])
 
     def fill_text_field(self, label: str, text: str) -> bool | None:
@@ -1327,8 +1351,14 @@ class NativeChrome:
         needles = [str(p).lower() for p in items]
         deadline = time.time() + max(0.0, timeout)
         next_uia = 0.0
+        debug = os.environ.get("STEAMGEN_DEBUG") == "1"
+        last_debug_title = None
         while True:
-            title = self.title().lower()
+            raw_title = self.title()
+            if debug and raw_title != last_debug_title:
+                print(f"[debug] outcome title={raw_title!r}", flush=True)
+                last_debug_title = raw_title
+            title = raw_title.lower()
             for prefix, needle in zip(items, needles):
                 if title.startswith(needle):
                     return prefix, None
