@@ -112,6 +112,7 @@ from steamgen.riot.native_chrome import (
     COORD_USERNAME,
     REDACT_FORM_BOX,
     REDACT_POPUP_BOX,
+    LOGIN_ERROR_BAD_CREDENTIALS,
     RIOT_HOME_TITLE,
     SIGNIN_TITLE,
     VERIFICATION_TITLE,
@@ -2248,6 +2249,9 @@ def run_native_session(
             )
             print(summary["error"], flush=True)
             return EXIT_ERROR
+        # Initialize accessibility before submit so the inline error message
+        # can be read immediately after the single submission.
+        chrome.warm_uia()
         _native_snapshot(chrome, "native_ready.png", redact)
 
         for label, coord, value in (
@@ -2291,10 +2295,39 @@ def run_native_session(
 
         # Exactly one submission; never re-click on timeout or error.  The
         # main-site flow normally redirects back to the Riot homepage logged
-        # in; an unexpected OTP gate still stops safely.
-        outcome = chrome.wait_for_any_title(
+        # in; an unexpected OTP gate still stops safely.  Riot's inline
+        # "username or password" error is detected from Chrome's visible
+        # accessibility text so a wrong password does not wait for the full
+        # timeout.
+        outcome, login_error = chrome.wait_for_login_outcome(
             (RIOT_HOME_TITLE, VERIFICATION_TITLE), timeout=timeout
         )
+
+        if login_error == LOGIN_ERROR_BAD_CREDENTIALS:
+            _native_snapshot(chrome, "native_after_login.png", redact)
+            summary["login"] = {
+                "posted": True,
+                "has_success": False,
+                "verification_required": False,
+                "engine": "native",
+                "flow": "riotgames.com",
+                "events": [],
+            }
+            summary["login_requests"] = []
+            write_json(out_root / "login_events.json", [])
+            write_json(out_root / "login_request.json", [])
+            summary.update(
+                {
+                    "error": "Riot rejected the username or password",
+                    "exit_code": EXIT_LOGIN_FAILED,
+                }
+            )
+            print(
+                "Riot rejected the username or password "
+                "(detected from the page)",
+                flush=True,
+            )
+            return EXIT_LOGIN_FAILED
 
         if outcome == RIOT_HOME_TITLE:
             # Wait for the SSO redirect to store the session cookie; this

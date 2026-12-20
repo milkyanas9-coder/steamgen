@@ -151,6 +151,39 @@ AUTH_COOKIE_NAMES = (
     "__Secure-session_state",
 )
 
+# Windows UI Automation exposes Chrome's rendered page text through the same
+# accessibility tree screen readers use.  It is not CDP and it does not touch
+# TLS/network traffic.  Only Text controls are read, never edit-field values.
+UIA_TREE_SCOPE_DESCENDANTS = 4
+
+# Riot's inline rejection message.  Keep this specific: a generic page error
+# must not be reported as bad credentials.
+BAD_CREDENTIAL_MARKERS = (
+    "username or password may be incorrect",
+    "username or password is incorrect",
+    "incorrect username or password",
+    "invalid username or password",
+    "check your details and try again",
+)
+LOGIN_ERROR_BAD_CREDENTIALS = "bad_credentials"
+
+
+def _normalized_visible_text(text: str) -> str:
+    return " ".join(str(text).split()).lower()
+
+
+def looks_like_bad_credentials(text: str) -> bool:
+    """True when visible page text contains Riot's bad-credentials message."""
+    normalized = _normalized_visible_text(text)
+    if not normalized:
+        return False
+    if any(marker in normalized for marker in BAD_CREDENTIAL_MARKERS):
+        return True
+    return "password" in normalized and (
+        "incorrect" in normalized or "invalid" in normalized
+    )
+
+
 if WINDOWS:
     import ctypes.wintypes as wt
 
@@ -687,6 +720,9 @@ class NativeChrome:
         self.desktop_handle = desktop_handle
         self.desktop_name = desktop_name
         self._closed = False
+        self._uia = None
+        self._uia_condition = None
+        self._uia_disabled = False
 
     @classmethod
     def launch(
@@ -872,6 +908,135 @@ class NativeChrome:
             remaining = deadline - time.time()
             if remaining <= 0:
                 return None
+            time.sleep(max(0.05, min(poll, remaining)))
+
+    def _init_uia(self):
+        """Create the Windows UI Automation client on first use."""
+        if self._uia is not None or self._uia_disabled:
+            return self._uia
+        if not WINDOWS:
+            self._uia_disabled = True
+            return None
+        try:
+            import comtypes  # noqa: PLC0415
+            import comtypes.client  # noqa: PLC0415
+
+            try:
+                comtypes.CoInitialize()
+            except Exception:  # noqa: BLE001
+                pass
+            module = comtypes.client.GetModule("UIAutomationCore.dll")
+            self._uia = comtypes.client.CreateObject(module.CUIAutomation)
+            self._uia_condition = self._uia.CreatePropertyCondition(
+                module.UIA_ControlTypePropertyId,
+                module.UIA_TextControlTypeId,
+            )
+        except Exception:  # noqa: BLE001
+            # Accessibility is an optimization; the title wait still works.
+            self._uia_disabled = True
+            self._uia = None
+            self._uia_condition = None
+        return self._uia
+
+    def page_texts(self) -> list[str]:
+        """Return visible Text control names from Chrome's accessibility tree.
+
+        Asking the top-level window first makes Chrome turn on renderer
+        accessibility; the render widget then exposes the page's visible text.
+        """
+        if not (WINDOWS and self.hwnd):
+            return []
+        uia = self._init_uia()
+        if uia is None or self._uia_condition is None:
+            return []
+        try:
+            if uia.ElementFromHandle(self.hwnd) is None:
+                return []
+            target = self._render_target()
+            if not target:
+                return []
+            root = uia.ElementFromHandle(target)
+            if root is None:
+                return []
+            found = root.FindAll(
+                UIA_TREE_SCOPE_DESCENDANTS, self._uia_condition
+            )
+            if found is None:
+                return []
+            texts: list[str] = []
+            for index in range(found.Length):
+                try:
+                    element = found.GetElement(index)
+                    if element is None:
+                        continue
+                    name = element.CurrentName
+                except Exception:  # noqa: BLE001
+                    continue
+                if name:
+                    texts.append(" ".join(str(name).split()))
+            return texts
+        except Exception:  # noqa: BLE001
+            return []
+
+    def has_bad_credentials_error(self) -> bool:
+        """True when Riot's inline bad-credentials message is on screen."""
+        texts = self.page_texts()
+        if not texts:
+            return False
+        return looks_like_bad_credentials(" ".join(texts))
+
+    def warm_uia(self, *, timeout: float = 2.0, poll: float = 0.2) -> bool:
+        """Initialize accessibility before submit; best-effort and silent.
+
+        Chrome can take a few hundred ms after navigation to expose the
+        renderer's accessibility tree, so retry briefly until text is visible.
+        """
+        deadline = time.time() + max(0.0, timeout)
+        while True:
+            try:
+                if self.page_texts():
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            if self._uia_disabled:
+                return False
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return False
+            time.sleep(max(0.05, min(poll, remaining)))
+
+    def wait_for_login_outcome(
+        self,
+        prefixes: tuple[str, ...] | list[str],
+        *,
+        timeout: float = 30.0,
+        poll: float = 0.1,
+        uia_poll: float = 0.25,
+    ) -> tuple[str | None, str | None]:
+        """Wait for a title outcome or Riot's visible rejection message.
+
+        Returns ``(title_prefix, None)`` on a title match, ``(None,
+        LOGIN_ERROR_BAD_CREDENTIALS)`` when the inline rejection text appears,
+        or ``(None, None)`` on timeout.  The title is checked first so a
+        successful redirect always wins.
+        """
+        items = list(prefixes)
+        needles = [str(p).lower() for p in items]
+        deadline = time.time() + max(0.0, timeout)
+        next_uia = 0.0
+        while True:
+            title = self.title().lower()
+            for prefix, needle in zip(items, needles):
+                if title.startswith(needle):
+                    return prefix, None
+            now = time.time()
+            if now >= next_uia:
+                if self.has_bad_credentials_error():
+                    return None, LOGIN_ERROR_BAD_CREDENTIALS
+                next_uia = now + max(0.05, uia_poll)
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return None, None
             time.sleep(max(0.05, min(poll, remaining)))
 
     def _capture_image(self):

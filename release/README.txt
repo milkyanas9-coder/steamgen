@@ -31,6 +31,10 @@ and local storage are kept.
 
 The launcher caps the post-submit wait at 10 seconds and stops as soon as the
 Riot session cookie appears, instead of always sleeping a fixed interval.
+Wrong credentials are also detected as soon as Riot paints its inline error
+message: the launcher reads the visible page text through Windows accessibility
+(no CDP, no proxy, no TLS interception), then closes and reports the account as
+bad credentials.
 
 You can also skip the picker by passing a file path:
 

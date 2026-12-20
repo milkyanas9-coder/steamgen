@@ -253,7 +253,11 @@ translate, component updates, crash reporting and background services
 disabled) and disposable profile caches are pruned after each closed run;
 Riot session cookies and local storage are preserved.  The launcher caps the
 post-submit wait at 10 seconds and stops as soon as the Riot session cookie is
-present instead of always sleeping a fixed interval.
+present instead of always sleeping a fixed interval.  Wrong credentials are
+detected as soon as Riot paints its inline error message: Chrome's visible page
+text is read through Windows UI Automation (the accessibility tree used by
+screen readers), so there is no CDP, proxy, or TLS interception and the network
+fingerprint is unchanged.
 
 Options: `--native` (plain-Chrome Windows login path), `--background`
 (run `--native` Chrome on an isolated hidden desktop), `--headed`,
@@ -285,6 +289,9 @@ use `--native --submit` for real sign-in.
   on the dedicated native profile, waits for the header **Sign In** button,
   clicks it, fills username/password, ticks “Stay signed in”, clicks Sign In
   **exactly once** and waits for Riot's SSO flow to return to the homepage.  It
+  watches the window title and, through Windows UI Automation, the visible page
+  text; Riot's inline bad-credentials message exits `7` immediately instead of
+  waiting for the full timeout.  It
   then closes Chrome and confirms the profile actually stored Riot's SSO
   session cookies (names/expiry only, never values) before reporting success
   with exit code `0`; credentials are never retried.  If the homepage returns

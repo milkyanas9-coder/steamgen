@@ -2696,6 +2696,17 @@ class FakeNativeChrome:
         self.events.append(("wait_any", tuple(prefixes)))
         return self._plan().get("outcome")
 
+    def wait_for_login_outcome(
+        self, prefixes, *, timeout=30.0, poll=0.1, uia_poll=0.25
+    ):
+        self.events.append(("wait_outcome", tuple(prefixes)))
+        if self._plan().get("bad_credentials"):
+            return None, "bad_credentials"
+        return self._plan().get("outcome"), None
+
+    def warm_uia(self):
+        self.events.append(("warm_uia",))
+
     def wait_for_signin_button(self, *, timeout=25.0, poll=0.25):
         self.events.append(("wait_signin_button",))
         return self._plan().get("signin_button", True)
@@ -3039,6 +3050,40 @@ def test_native_timeout_after_submit_never_retries_and_closes(tmp_path, monkeypa
     assert "did not reach" in summary["error"]
 
 
+def test_native_visible_bad_credentials_message_returns_early(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot.native_chrome import COORD_SUBMIT, RIOT_HOME_TITLE
+
+    rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {
+            "titles": {RIOT_HOME_TITLE: True, "Sign in": True},
+            "outcome": None,
+            "bad_credentials": True,
+        },
+        ("--submit", "--timeout", "10"),
+    )
+    assert code == EXIT_LOGIN_FAILED
+    assert [c for c in chrome.clicks if c == COORD_SUBMIT] == [COORD_SUBMIT]
+    assert [e[1] for e in chrome.events if e[0] == "snapshot"] == [
+        "native_home.png",
+        "native_ready.png",
+        "native_filled.png",
+        "native_after_login.png",
+    ]
+    assert ("warm_uia",) in chrome.events
+    assert ("wait_outcome", (RIOT_HOME_TITLE, "Verification Required")) in (
+        chrome.events
+    )
+    assert chrome.closed is True
+    assert summary["login"]["posted"] is True
+    assert summary["login"]["has_success"] is False
+    assert summary["login"]["verification_required"] is False
+    assert "rejected the username or password" in summary["error"]
+
+
 def test_native_existing_profile_session_skips_login_without_typing(
     tmp_path, monkeypatch
 ):
@@ -3147,6 +3192,67 @@ def test_native_wait_for_auth_session_returns_as_soon_as_cookie_exists(
     monkeypatch.setattr(chrome, "has_auth_session", lambda: next(answers))
     monkeypatch.setattr(nc.time, "sleep", lambda _seconds: None)
     assert chrome.wait_for_auth_session(timeout=1.0) is True
+
+
+def test_native_visible_bad_credentials_text_is_detected(tmp_path, monkeypatch):
+    from steamgen.riot import native_chrome as nc
+
+    chrome = nc.NativeChrome(1, 1, tmp_path / "profile", tmp_path / "out")
+    monkeypatch.setattr(
+        chrome,
+        "page_texts",
+        lambda: [
+            "Sign in",
+            "Your username or password may be incorrect. "
+            "Check your details and try again.",
+        ],
+    )
+    assert chrome.has_bad_credentials_error() is True
+
+    monkeypatch.setattr(
+        chrome, "page_texts", lambda: ["Sign in", "Stay signed in"]
+    )
+    assert chrome.has_bad_credentials_error() is False
+
+
+def test_native_wait_for_login_outcome_returns_on_visible_error(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot import native_chrome as nc
+
+    chrome = nc.NativeChrome(1, 1, tmp_path / "profile", tmp_path / "out")
+    monkeypatch.setattr(chrome, "title", lambda: "Sign in - Google Chrome")
+    monkeypatch.setattr(chrome, "has_bad_credentials_error", lambda: True)
+    monkeypatch.setattr(nc.time, "sleep", lambda _seconds: None)
+    assert chrome.wait_for_login_outcome(
+        (nc.RIOT_HOME_TITLE,), timeout=1.0
+    ) == (None, nc.LOGIN_ERROR_BAD_CREDENTIALS)
+
+
+def test_native_wait_for_login_outcome_prefers_title_over_error_text(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot import native_chrome as nc
+
+    chrome = nc.NativeChrome(1, 1, tmp_path / "profile", tmp_path / "out")
+    monkeypatch.setattr(chrome, "title", lambda: "Riot Games - Google Chrome")
+    monkeypatch.setattr(chrome, "has_bad_credentials_error", lambda: True)
+    assert chrome.wait_for_login_outcome(
+        (nc.RIOT_HOME_TITLE,), timeout=1.0
+    ) == (nc.RIOT_HOME_TITLE, None)
+
+
+def test_native_bad_credentials_text_variants():
+    from steamgen.riot.native_chrome import looks_like_bad_credentials
+
+    assert looks_like_bad_credentials(
+        "Your username or password may be incorrect. "
+        "Check your details and try again."
+    )
+    assert looks_like_bad_credentials("Incorrect username or password")
+    assert looks_like_bad_credentials("Your password is invalid")
+    assert not looks_like_bad_credentials("Oops! Something went wrong")
+    assert not looks_like_bad_credentials("")
 
 
 def test_native_lean_chrome_flags_and_background_variants():
