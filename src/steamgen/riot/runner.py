@@ -109,6 +109,7 @@ from steamgen.riot.native_chrome import (
     REDACT_FORM_BOX,
     REDACT_POPUP_BOX,
     LOGIN_ERROR_BAD_CREDENTIALS,
+    LOGIN_ERROR_CAPTCHA_CHALLENGE,
     RIOT_HOME_TITLE,
     SIGNIN_TITLE,
     VERIFICATION_TITLE,
@@ -2395,6 +2396,49 @@ def run_native_session(
             )
             return EXIT_LOGIN_FAILED
 
+        if login_error == LOGIN_ERROR_CAPTCHA_CHALLENGE:
+            _native_snapshot(chrome, "native_after_login.png", redact)
+            prompt = ""
+            try:
+                prompt = chrome.captcha_challenge_prompt() or ""
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                chrome.save_challenge_image(
+                    out_root / "native_challenge.png"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            summary["login"] = {
+                "posted": True,
+                "has_success": False,
+                "verification_required": False,
+                "engine": "native",
+                "flow": "riotgames.com",
+                "events": [],
+            }
+            summary["login_requests"] = []
+            write_json(out_root / "login_events.json", [])
+            write_json(out_root / "login_request.json", [])
+            summary.update(
+                {
+                    "error": (
+                        "Riot's hCaptcha served a visible challenge that the "
+                        "native login path does not solve"
+                        + (f" ({prompt})" if prompt else "")
+                    ),
+                    "captcha_challenge": True,
+                    "captcha_prompt": prompt,
+                    "exit_code": EXIT_UNSUPPORTED,
+                }
+            )
+            print(
+                "Riot's hCaptcha served a visible challenge; native mode "
+                "stopped without clicking Skip or retrying",
+                flush=True,
+            )
+            return EXIT_UNSUPPORTED
+
         if outcome == RIOT_HOME_TITLE:
             # Wait for the SSO redirect to store the session cookie; this
             # normally completes in a few hundred ms, capped at 3s.
@@ -2419,11 +2463,11 @@ def run_native_session(
                             "Riot returned to the homepage without storing a "
                             "login session"
                         ),
-                        "exit_code": EXIT_LOGIN_FAILED,
+                        "exit_code": EXIT_ERROR,
                     }
                 )
                 print(summary["error"], flush=True)
-                return EXIT_LOGIN_FAILED
+                return EXIT_ERROR
             summary["login"] = {
                 "posted": True,
                 "has_success": True,
@@ -2509,11 +2553,11 @@ def run_native_session(
         summary.update(
             {
                 "error": "login did not reach a logged-in or verification screen",
-                "exit_code": EXIT_LOGIN_FAILED,
+                "exit_code": EXIT_ERROR,
             }
         )
         print(summary["error"], flush=True)
-        return EXIT_LOGIN_FAILED
+        return EXIT_ERROR
     except Exception as exc:  # noqa: BLE001
         summary.update({"error": repr(exc), "exit_code": EXIT_ERROR})
         print(f"error: {exc!r}", flush=True)

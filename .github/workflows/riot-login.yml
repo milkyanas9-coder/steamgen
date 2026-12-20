@@ -2,6 +2,22 @@ name: Riot login (manual)
 
 on:
   workflow_dispatch:
+    inputs:
+      only_fake:
+        description: "Run only the last (fake) account"
+        type: boolean
+        default: false
+      chrome_mode:
+        description: "Browser to use"
+        type: choice
+        options:
+          - portable
+          - system
+        default: portable
+      capture_challenge:
+        description: "Upload challenge-only crop for solver work"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,15 +60,22 @@ jobs:
         shell: pwsh
         env:
           RIOT_COMBO_TEST: ${{ secrets.RIOT_COMBO_TEST }}
+          ONLY_FAKE: ${{ inputs.only_fake }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:RIOT_COMBO_TEST)) {
             throw "Repository secret RIOT_COMBO_TEST is missing."
+          }
+          $combo = $env:RIOT_COMBO_TEST
+          if ($env:ONLY_FAKE -eq "true") {
+            $entries = @($combo -split "`r?`n" | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith("#") })
+            if ($entries.Count -lt 1) { throw "No accounts in RIOT_COMBO_TEST." }
+            $combo = $entries[-1] + "`n"
           }
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           $utf8 = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText(
             (Join-Path $PWD "artifacts\riot_combo_test.txt"),
-            $env:RIOT_COMBO_TEST,
+            $combo,
             $utf8
           )
           Write-Output "Wrote temporary combo file."
@@ -62,6 +85,9 @@ jobs:
         env:
           STEAMGEN_DEBUG: "1"
         run: |
+          if ("${{ inputs.chrome_mode }}" -eq "system") {
+            $env:STEAMGEN_CHROME_PATH = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+          }
           $sw = [System.Diagnostics.Stopwatch]::StartNew()
           $lines = [System.Collections.Generic.List[string]]::new()
           & cmd.exe /c "release\RiotLogin.cmd artifacts\riot_combo_test.txt" 2>&1 | ForEach-Object {
@@ -89,6 +115,7 @@ jobs:
             artifacts/runs/riot_gui/**/summary.json
             artifacts/runs/riot_gui/**/native_filled.png
             artifacts/runs/riot_gui/**/native_after_login.png
+            artifacts/runs/riot_gui/**/native_challenge.png
           if-no-files-found: warn
           retention-days: 7
 

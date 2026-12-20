@@ -176,6 +176,22 @@ BAD_CREDENTIAL_MARKERS = (
     "check your details and try again",
 )
 LOGIN_ERROR_BAD_CREDENTIALS = "bad_credentials"
+LOGIN_ERROR_CAPTCHA_CHALLENGE = "captcha_challenge"
+
+# Visible hCaptcha challenge prompts.  The sign-in page itself always mentions
+# hCaptcha in its footer, so only an actual challenge instruction or its Skip
+# button counts.  Native mode never solves challenges and never clicks Skip.
+CAPTCHA_CHALLENGE_TEXT_MARKERS = (
+    "click the object",
+    "click on the two",
+    "click on the ",
+    "select the item",
+    "select all",
+    "identify everything",
+    "please click on",
+    "move the ",
+    "drag the ",
+)
 
 
 def _normalized_visible_text(text: str) -> str:
@@ -1560,6 +1576,101 @@ class NativeChrome:
                 return False
             time.sleep(max(0.05, min(poll, remaining)))
 
+    def captcha_challenge_prompt(self) -> str | None:
+        """Return the visible hCaptcha challenge prompt, if one is showing.
+
+        Detects the challenge either from its Skip button (the sign-in form
+        has no Skip control) or from the instruction text.  Only visible
+        controls inside the render widget are considered.
+        """
+        if not (WINDOWS and self.hwnd):
+            return None
+        target = self._render_target()
+        if not target:
+            return None
+        try:
+            rleft, rtop, rw, rh = window_rect(target)
+        except Exception:  # noqa: BLE001
+            return None
+        controls = self._uia_controls((UIA_BUTTON, UIA_TEXT))
+        for ctype, name, rect, _element in controls:
+            if not name:
+                continue
+            cx = (rect[0] + rect[2]) // 2
+            cy = (rect[1] + rect[3]) // 2
+            if not (rleft <= cx < rleft + rw and rtop <= cy < rtop + rh):
+                continue
+            if ctype == UIA_BUTTON and (
+                name == "skip"
+                or name.startswith("skip ")
+                or "skip challenge" in name
+            ):
+                return name
+            if ctype == UIA_TEXT and any(
+                marker in name for marker in CAPTCHA_CHALLENGE_TEXT_MARKERS
+            ):
+                return name
+        return None
+
+    def has_captcha_challenge(self) -> bool:
+        """True when Riot's hCaptcha widget is showing a visible challenge."""
+        if self.captcha_challenge_prompt():
+            return True
+        try:
+            texts = self.page_texts()
+        except Exception:  # noqa: BLE001
+            return False
+        for text in texts:
+            lowered = text.lower()
+            if any(
+                marker in lowered for marker in CAPTCHA_CHALLENGE_TEXT_MARKERS
+            ):
+                return True
+        return False
+
+    def save_challenge_image(self, path) -> bool:
+        """Save only the hCaptcha challenge card for offline solver work.
+
+        The crop is derived from the Skip button rectangle and stays strictly
+        inside the challenge card, so credential fields behind the overlay are
+        never included.  Never called for uploads in normal runs.
+        """
+        if not (WINDOWS and self.hwnd):
+            return False
+        skip_rect = None
+        for _ctype, name, rect, _element in self._uia_controls((UIA_BUTTON,)):
+            if (
+                name == "skip"
+                or name.startswith("skip ")
+                or "skip challenge" in name
+            ):
+                skip_rect = rect
+                break
+        if skip_rect is None:
+            return False
+        img = self._capture_image()
+        if img is None:
+            return False
+        w, h = img.size
+        left, top, _ww, _hh = window_rect(self.hwnd)
+        skip_right = int(skip_rect[2]) - left
+        skip_bottom = int(skip_rect[3]) - top
+        x1 = max(0, skip_right - 502)
+        x2 = min(w, skip_right + 4)
+        y2 = min(h, skip_bottom + 8)
+        y1 = max(0, y2 - 564)
+        if x2 <= x1 or y2 <= y1:
+            return False
+        try:
+            from pathlib import Path  # noqa: PLC0415
+
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            img.crop((x1, y1, x2, y2)).save(target)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
     def wait_for_login_outcome(
         self,
         prefixes: tuple[str, ...] | list[str],
@@ -1628,6 +1739,11 @@ class NativeChrome:
             if now >= next_uia:
                 if self.has_bad_credentials_error():
                     return None, LOGIN_ERROR_BAD_CREDENTIALS
+                try:
+                    if self.has_captcha_challenge():
+                        return None, LOGIN_ERROR_CAPTCHA_CHALLENGE
+                except Exception:  # noqa: BLE001
+                    pass
                 next_uia = now + max(0.05, uia_poll)
             remaining = deadline - time.time()
             if remaining <= 0:

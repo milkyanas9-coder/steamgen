@@ -2702,7 +2702,21 @@ class FakeNativeChrome:
         self.events.append(("wait_outcome", tuple(prefixes)))
         if self._plan().get("bad_credentials"):
             return None, "bad_credentials"
+        if self._plan().get("captcha_challenge"):
+            return None, "captcha_challenge"
         return self._plan().get("outcome"), None
+
+    def captcha_challenge_prompt(self):
+        if self._plan().get("captcha_challenge"):
+            return self._plan().get(
+                "captcha_prompt",
+                "click the object that does not fit the row pattern",
+            )
+        return None
+
+    def save_challenge_image(self, path):
+        self.events.append(("save_challenge", str(path)))
+        return self._plan().get("save_challenge", True)
 
     def warm_uia(self):
         self.events.append(("warm_uia",))
@@ -3113,7 +3127,7 @@ def test_native_timeout_after_submit_never_retries_and_closes(tmp_path, monkeypa
         {"titles": {RIOT_HOME_TITLE: True, "Sign in": True}, "outcome": None},
         ("--submit", "--timeout", "1"),
     )
-    assert code == EXIT_LOGIN_FAILED
+    assert code == EXIT_ERROR
     assert [c for c in chrome.clicks if c == COORD_SUBMIT] == [COORD_SUBMIT]
     assert [e[1] for e in chrome.events if e[0] == "snapshot"] == [
         "native_home.png",
@@ -3162,6 +3176,40 @@ def test_native_visible_bad_credentials_message_returns_early(
     assert "rejected the username or password" in summary["error"]
 
 
+def test_native_captcha_challenge_is_reported_as_unsupported_not_bad_credentials(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot.native_chrome import COORD_SUBMIT, RIOT_HOME_TITLE
+
+    rr, code, summary, out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {
+            "titles": {RIOT_HOME_TITLE: True, "Sign in": True},
+            "outcome": None,
+            "captcha_challenge": True,
+            "captcha_prompt": "click on the two characters that are partly blocked by a line",
+        },
+        ("--submit", "--timeout", "10"),
+    )
+    assert code == EXIT_UNSUPPORTED
+    assert [c for c in chrome.clicks if c == COORD_SUBMIT] == [COORD_SUBMIT]
+    assert [e[1] for e in chrome.events if e[0] == "snapshot"] == [
+        "native_home.png",
+        "native_ready.png",
+        "native_filled.png",
+        "native_after_login.png",
+    ]
+    assert ("save_challenge", str(out / "native_challenge.png")) in chrome.events
+    assert chrome.closed is True
+    assert summary["captcha_challenge"] is True
+    assert summary["captcha_prompt"].startswith("click on the two characters")
+    assert "hCaptcha" in summary["error"]
+    saved = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert saved["exit_code"] == EXIT_UNSUPPORTED
+    assert saved["captcha_challenge"] is True
+
+
 def test_native_existing_profile_session_skips_login_without_typing(
     tmp_path, monkeypatch
 ):
@@ -3207,7 +3255,7 @@ def test_native_homepage_without_stored_session_is_not_success(tmp_path, monkeyp
         },
         ("--submit", "--timeout", "1"),
     )
-    assert code == EXIT_LOGIN_FAILED
+    assert code == EXIT_ERROR
     assert [c for c in chrome.clicks if c == COORD_SUBMIT] == [COORD_SUBMIT]
     assert chrome.closed is True
     assert summary["login"]["posted"] is True
@@ -3318,6 +3366,84 @@ def test_native_wait_for_login_outcome_prefers_title_over_error_text(
     assert chrome.wait_for_login_outcome(
         (nc.RIOT_HOME_TITLE,), timeout=1.0
     ) == (nc.RIOT_HOME_TITLE, None)
+
+
+def test_native_wait_for_login_outcome_returns_on_captcha_challenge(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot import native_chrome as nc
+
+    chrome = nc.NativeChrome(1, 1, tmp_path / "profile", tmp_path / "out")
+    monkeypatch.setattr(chrome, "title", lambda: "Sign in - Google Chrome")
+    monkeypatch.setattr(chrome, "has_bad_credentials_error", lambda: False)
+    monkeypatch.setattr(chrome, "has_captcha_challenge", lambda: True)
+    monkeypatch.setattr(nc.time, "sleep", lambda _seconds: None)
+    assert chrome.wait_for_login_outcome(
+        (nc.RIOT_HOME_TITLE,), timeout=1.0
+    ) == (None, nc.LOGIN_ERROR_CAPTCHA_CHALLENGE)
+
+
+def test_native_captcha_challenge_prompt_detects_skip_button_and_prompt_text(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot import native_chrome as nc
+
+    chrome = nc.NativeChrome(1, 1, tmp_path / "profile", tmp_path / "out")
+    monkeypatch.setattr(chrome, "_render_target", lambda: 2)
+    monkeypatch.setattr(nc, "window_rect", lambda _target: (0, 0, 1024, 720))
+    monkeypatch.setattr(
+        chrome,
+        "_uia_controls",
+        lambda control_types=None: [
+            (nc.UIA_BUTTON, "skip challenge, page 1 of 2", (689, 682, 768, 718), None),
+        ],
+    )
+    assert chrome.captcha_challenge_prompt() == "skip challenge, page 1 of 2"
+    assert chrome.has_captcha_challenge() is True
+
+    monkeypatch.setattr(
+        chrome,
+        "_uia_controls",
+        lambda control_types=None: [
+            (
+                nc.UIA_TEXT,
+                "click on the two characters that are partly blocked by a line",
+                (280, 180, 740, 230),
+                None,
+            ),
+        ],
+    )
+    assert chrome.captcha_challenge_prompt().startswith("click on the two")
+    assert chrome.has_captcha_challenge() is True
+
+    monkeypatch.setattr(
+        chrome,
+        "_uia_controls",
+        lambda control_types=None: [
+            (nc.UIA_BUTTON, "sign in", (460, 642, 549, 730), None),
+            (nc.UIA_TEXT, "this site is protected by hcaptcha and its", (300, 650, 700, 680), None),
+        ],
+    )
+    assert chrome.captcha_challenge_prompt() is None
+    assert chrome.has_captcha_challenge() is False
+
+
+def test_native_captcha_challenge_prompt_ignores_controls_outside_render_widget(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot import native_chrome as nc
+
+    chrome = nc.NativeChrome(1, 1, tmp_path / "profile", tmp_path / "out")
+    monkeypatch.setattr(chrome, "_render_target", lambda: 2)
+    monkeypatch.setattr(nc, "window_rect", lambda _target: (0, 0, 1024, 720))
+    monkeypatch.setattr(
+        chrome,
+        "_uia_controls",
+        lambda control_types=None: [
+            (nc.UIA_BUTTON, "skip", (1200, 100, 1280, 140), None),
+        ],
+    )
+    assert chrome.captcha_challenge_prompt() is None
 
 
 def test_native_bad_credentials_text_variants():
