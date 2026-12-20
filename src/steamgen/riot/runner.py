@@ -1,10 +1,12 @@
 """Riot Games sign-in + hCaptcha runner (Playwright, system Chrome).
 
-The flow mirrors ``scripts/live/riot_probe.py``: open Riot's identity login,
-fill the credentials supplied through ``RIOT_USER`` / ``RIOT_PASS``, submit
-once and wait for hCaptcha's invisible challenge iframe.  The challenge is then
-classified and analysed.  Without ``--submit`` nothing is clicked on the board:
-the runner records the exact plan it *would* execute.
+The flow opens Riot's real web SSO sign-in page (``prod-xsso-riotgames``)
+with a fresh PKCE pair/state per run, fills the credentials supplied through
+``RIOT_USER`` / ``RIOT_PASS``, submits once and waits for hCaptcha's visible
+challenge iframe (or handles an invisible pass straight from the login
+response).  The challenge is then classified and analysed.  Without
+``--submit`` nothing is clicked on the board: the runner records the exact
+plan it *would* execute.
 
 Supported boards
 ----------------
@@ -46,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -55,7 +58,7 @@ import secrets
 import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 from steamgen.riot.board import (
     FAMILY_ANIMAL,
@@ -83,11 +86,27 @@ ARTIFACT_ROOT = ROOT / "artifacts" / "runs" / "riot_solve"
 AUTH_BASE = "https://auth.riotgames.com"
 AUTHORIZATION_URL = f"{AUTH_BASE}/api/v1/authorization"
 LOGIN_TOKEN_URL = f"{AUTH_BASE}/api/v1/login-token"
+TOKEN_URL = f"{AUTH_BASE}/token"
 USERINFO_URL = f"{AUTH_BASE}/userinfo"
 
-# Same client parameters as scripts/live/riot_probe.py::login_url().
-REDIRECT = quote("riotclient://auth/v1/{login_token}", safe="")
-SDK = "26.10.4.3c6410354b7e52f773772d9025b1c68dd048298c"
+# Real web SSO flow (same one the Riot website / account page uses).  The old
+# native riot-client URL with a static PKCE challenge was rejected with
+# auth_failure; this flow generates a fresh S256 pair per run and mirrors the
+# authenticated.riotgames.com request shape observed in a normal browser.
+WEB_CLIENT_ID = "prod-xsso-riotgames"
+WEB_REDIRECT_URI = "https://xsso.riotgames.com/redirect"
+WEB_SCOPE = "openid account email offline_access"
+WEB_AUTHORIZE_URL = "https://auth.riotgames.com/authorize"
+AUTHENTICATE_URL = "https://authenticate.riotgames.com/"
+REAL_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+)
+DEFAULT_PROFILE_DIR = (
+    Path(os.environ.get("LOCALAPPDATA") or str(Path.home()))
+    / "steamgen"
+    / "riot-profile"
+)
 
 USER_SELECTOR = 'input[data-testid="input-username"]'
 PASS_SELECTOR = 'input[data-testid="input-password"]'
@@ -112,6 +131,8 @@ EXIT_UNSUPPORTED = 3
 EXIT_SOLVER_UNAVAILABLE = 4
 EXIT_NO_TARGETS = 5
 EXIT_NO_CHALLENGE = 6
+EXIT_LOGIN_FAILED = 7
+EXIT_VERIFICATION_REQUIRED = 8
 
 TOKEN_LEN_JS = r"""
 () => {
@@ -218,7 +239,7 @@ BOARD_JS = r"""
 
 
 # ---------------------------------------------------------------------------
-# Login helpers (mirroring scripts/live/riot_probe.py)
+# Login helpers (web SSO + PKCE; probe mirrors the same URL)
 # ---------------------------------------------------------------------------
 
 _PROBE: Any | None = None
@@ -247,22 +268,58 @@ def _load_probe():
     return _PROBE
 
 
-def login_url() -> str:
-    """Riot identity login URL (identical to the probe's ``login_url()``)."""
-    probe = _load_probe()
-    if probe is not None:
-        try:
-            return probe.login_url()
-        except Exception:  # noqa: BLE001
-            pass
-    return (
-        "https://authenticate.riotgames.com/login"
-        "?client_id=riot-client&locale=en_US"
-        f"&redirect_uri={REDIRECT}"
-        "&platform=windows&remember=true&riot_theme=riot"
-        "&riotclient_product_id=&riotclient_patchline=KeystoneFoundationLiveWin"
-        f"&riotclient_session_id={_uuid()}&sdk_version={SDK}"
-        "&method=riot_identity&code_challenge=oSeJcRP9spwa2DObSWCdurKSle1hdv1IsYBbtC8AC64"
+def make_pkce() -> tuple[str, str]:
+    """Return a fresh PKCE ``(code_verifier, S256 code_challenge)`` pair."""
+    verifier = secrets.token_urlsafe(64)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def make_auth_state() -> dict:
+    """Fresh per-run PKCE/state material (kept in memory only)."""
+    verifier, challenge = make_pkce()
+    return {
+        "code_verifier": verifier,
+        "code_challenge": challenge,
+        "state": secrets.token_hex(13),
+    }
+
+
+def login_url(auth_state: dict | None = None) -> str:
+    """Build Riot's web SSO authorize URL with a dynamic PKCE challenge.
+
+    This is the same starting point a browser uses when it signs in through
+    the Riot website: ``auth.riotgames.com/authorize?...``.  Riot's server
+    answers with a 303 to ``authenticate.riotgames.com/login?...`` carrying
+    the correctly nested/encoded ``redirect_uri``; hand-building that second
+    URL is what previously produced Riot's "Oops! Something went wrong"
+    page.  When ``auth_state`` is supplied the generated verifier/challenge/
+    state are stored there (in memory) so a later token exchange can use the
+    matching verifier.
+    """
+    state = auth_state if auth_state is not None else {}
+    verifier = state.get("code_verifier")
+    challenge = state.get("code_challenge")
+    nonce = state.get("state")
+    if not (isinstance(verifier, str) and verifier and isinstance(challenge, str) and challenge):
+        verifier, challenge = make_pkce()
+        state["code_verifier"] = verifier
+        state["code_challenge"] = challenge
+    if not (isinstance(nonce, str) and nonce):
+        nonce = secrets.token_hex(13)
+        state["state"] = nonce
+    return f"{WEB_AUTHORIZE_URL}?" + urlencode(
+        {
+            "client_id": WEB_CLIENT_ID,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "redirect_uri": WEB_REDIRECT_URI,
+            "response_type": "code",
+            "scope": WEB_SCOPE,
+            "state": nonce,
+        },
+        quote_via=quote,
     )
 
 
@@ -282,12 +339,70 @@ def launch_browser(playwright, *, headed: bool = False):
     )
 
 
-def sign_in(page, user: str, password: str, *, wait_ms: int = 4500) -> None:
-    """Open the login page and submit the form once (no account creation)."""
-    page.goto(login_url(), wait_until="domcontentloaded", timeout=60000)
+def launch_persistent_context(playwright, *, headed: bool = False, profile_dir=None):
+    """Dedicated persistent Chrome profile (keeps Riot device-trust cookies).
+
+    Never point this at the user's personal browser profile; it defaults to a
+    per-user ``steamgen/riot-profile`` directory under LOCALAPPDATA.
+    """
+    path = Path(profile_dir) if profile_dir else DEFAULT_PROFILE_DIR
+    path.mkdir(parents=True, exist_ok=True)
+    kwargs = {
+        "user_data_dir": str(path),
+        "executable_path": CHROME,
+        "headless": not headed,
+        "locale": "en-US",
+        "viewport": {"width": 1280, "height": 900},
+        "user_agent": REAL_UA,
+        "args": ["--disable-blink-features=AutomationControlled"],
+        "ignore_default_args": ["--enable-automation"],
+    }
+    return playwright.chromium.launch_persistent_context(**kwargs)
+
+
+def sign_in(
+    page,
+    user: str,
+    password: str,
+    *,
+    wait_ms: int = 4500,
+    auth_state: dict | None = None,
+) -> None:
+    """Open Riot's web SSO login page and submit the form once."""
+    page.goto(login_url(auth_state), wait_until="domcontentloaded", timeout=60000)
+    ready = False
+    try:
+        page.wait_for_selector(USER_SELECTOR, timeout=20000)
+        ready = True
+    except Exception:  # noqa: BLE001 - inspect the page before waiting longer
+        pass
+    if not ready:
+        body = ""
+        try:
+            body = page.inner_text("body") or ""
+        except Exception:  # noqa: BLE001
+            body = ""
+        if "Oops! Something went wrong" in body or "trouble right now" in body:
+            raise RuntimeError(
+                "Riot returned 'Oops! Something went wrong' instead of the "
+                "sign-in form; refusing to submit credentials"
+            )
+        try:
+            page.wait_for_selector(USER_SELECTOR, timeout=40000)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                "Riot sign-in form did not load; refusing to submit credentials"
+            ) from exc
     page.wait_for_timeout(wait_ms)
     page.fill(USER_SELECTOR, user)
     page.fill(PASS_SELECTOR, password)
+    # Mirror the normal web sign-in: keep the browser session ("Stay signed in").
+    try:
+        remember = page.locator('[data-testid="input-remember"]')
+        if remember.count() and not remember.first.is_checked():
+            remember.first.check(timeout=3000)
+    except Exception:  # noqa: BLE001 - optional convenience checkbox
+        pass
     page.wait_for_timeout(700)
     page.click(SIGNIN_SELECTOR, timeout=8000)
 
@@ -307,17 +422,25 @@ def challenge_frames(page) -> list:
     return out
 
 
+def visible_challenge(page):
+    """Return the visible hCaptcha challenge iframe, or ``None``."""
+    for frame in challenge_frames(page):
+        try:
+            box = frame.frame_element().bounding_box()
+        except Exception:  # noqa: BLE001
+            box = None
+        if box and box.get("width", 0) > 100:
+            return frame
+    return None
+
+
 def wait_challenge(page, timeout: float = 20.0, *, poll_ms: int = 300):
     """Wait for the visible hCaptcha challenge iframe (width > 100)."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        for frame in challenge_frames(page):
-            try:
-                box = frame.frame_element().bounding_box()
-            except Exception:  # noqa: BLE001
-                box = None
-            if box and box.get("width", 0) > 100:
-                return frame
+        frame = visible_challenge(page)
+        if frame is not None:
+            return frame
         page.wait_for_timeout(poll_ms)
     return None
 
@@ -685,7 +808,7 @@ def wait_for_pass(page, *, timeout: float = 12.0, poll_ms: int = 400) -> dict:
             page.wait_for_timeout(poll_ms)
             token = token_present(page)
             return {
-                "passed": True,
+                "passed": bool(token),
                 "token": token,
                 "challenge_open": challenge_open(page),
             }
@@ -841,14 +964,59 @@ def _safe_error_info(data: Any) -> dict | None:
     return safe or None
 
 
+def is_login_endpoint(url: str) -> bool:
+    """Exact Riot login endpoint match (never matches ``/api/v1/login-token``)."""
+    try:
+        parsed = urlparse(url or "")
+    except Exception:  # noqa: BLE001
+        return False
+    host = (parsed.hostname or "").lower()
+    if not (host == "riotgames.com" or host.endswith(".riotgames.com")):
+        return False
+    return parsed.path == "/api/v1/login"
+
+
+def is_callback_url(url: str) -> bool:
+    """True for the OAuth callback URL carrying a one-time ``code``."""
+    try:
+        parsed = urlparse(url or "")
+    except Exception:  # noqa: BLE001
+        return False
+    host = (parsed.hostname or "").lower()
+    if host != "xsso.riotgames.com":
+        return False
+    if parsed.path != "/redirect":
+        return False
+    try:
+        return "code" in parse_qs(parsed.query)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _callback_uri(data: dict) -> str | None:
+    """Best-effort in-memory callback/login URI from a success payload."""
+    for key in ("redirect_url", "redirect_uri", "uri"):
+        value = data.get(key)
+        if isinstance(value, str) and value.startswith("http"):
+            return value
+    response = data.get("response")
+    parameters = response.get("parameters") if isinstance(response, dict) else None
+    uri = parameters.get("uri") if isinstance(parameters, dict) else None
+    if isinstance(uri, str) and uri:
+        return uri
+    return None
+
+
 def make_response_recorder(
     events: list[dict], *, login_state: dict | None = None
 ) -> Callable:
-    """Record safe status metadata; optionally keep ``login_token`` in memory.
+    """Record safe status metadata; optionally keep tokens in memory.
 
-    The token is written only to the caller-owned ``login_state`` dict (never
-    to ``events``, artifacts, logs or stdout) so the display-name lookup can
-    exchange it for an authenticated session after the browser login.
+    Tokens/callback URIs are written only to the caller-owned ``login_state``
+    dict (never to ``events``, artifacts, logs or stdout) so the display-name
+    lookup can exchange them for an authenticated session after the login.
+    Recognised outcomes: success (login_token / redirect), email verification
+    required (multifactor), and error/auth_failure.
     """
 
     def _record(response) -> None:
@@ -856,7 +1024,7 @@ def make_response_recorder(
             url = response.url or ""
         except Exception:  # noqa: BLE001
             return
-        if "/api/v1/login" not in url:
+        if not is_login_endpoint(url):
             return
         try:
             status = int(response.status)
@@ -878,13 +1046,50 @@ def make_response_recorder(
             except Exception:  # noqa: BLE001
                 data = None
             if isinstance(data, dict):
+                kind = data.get("type")
+                if isinstance(kind, str) and re.fullmatch(r"[a-z_\-]{1,24}", kind):
+                    entry["type"] = kind
+                multi = data.get("multifactor")
+                if kind == "multifactor" or isinstance(multi, dict):
+                    entry["verification_required"] = True
+                    method_value = None
+                    if isinstance(multi, dict):
+                        method_value = multi.get("method") or multi.get("auth_method")
+                    if isinstance(method_value, str) and method_value in {
+                        "email",
+                        "sms",
+                        "totp",
+                        "riot_mobile",
+                    }:
+                        entry["verification_method"] = method_value
+                    events.append(entry)
+                    return
                 success = data.get("success")
-                if isinstance(success, dict):
+                response_obj = data.get("response")
+                uri = None
+                if isinstance(response_obj, dict):
+                    params = response_obj.get("parameters")
+                    if isinstance(params, dict):
+                        candidate = params.get("uri")
+                        if isinstance(candidate, str) and candidate:
+                            uri = candidate
+                is_success = (
+                    isinstance(success, dict)
+                    or kind == "success"
+                    or (kind == "response" and bool(uri))
+                )
+                if is_success:
                     entry["has_success"] = True
                     if login_state is not None:
-                        token = success.get("login_token")
-                        if isinstance(token, str) and token:
-                            login_state["login_token"] = token
+                        source = success if isinstance(success, dict) else data
+                        for key in ("login_token", "token"):
+                            token = source.get(key) if isinstance(source, dict) else None
+                            if isinstance(token, str) and token:
+                                login_state["login_token"] = token
+                                break
+                        callback = _callback_uri(data)
+                        if callback:
+                            login_state["callback_uri"] = callback
                 else:
                     error_info = _safe_error_info(data)
                     if error_info:
@@ -917,9 +1122,14 @@ def wait_login_result(
                 "status": last.get("status"),
                 "method": last.get("method") or "",
                 "has_success": bool(last.get("has_success")),
+                "verification_required": bool(last.get("verification_required")),
                 "redirected": False,
                 "url": safe_url(getattr(page, "url", "") or ""),
             }
+            if last.get("type"):
+                out["type"] = last["type"]
+            if last.get("verification_method"):
+                out["verification_method"] = last["verification_method"]
             if last.get("error"):
                 out["error"] = last["error"]
             return out
@@ -933,8 +1143,19 @@ def wait_login_result(
                 "status": None,
                 "method": "",
                 "has_success": False,
+                "verification_required": False,
                 "redirected": True,
                 "url": safe_url(url),
+            }
+        if page_verification_required(page):
+            return {
+                "posted": False,
+                "status": None,
+                "method": "",
+                "has_success": False,
+                "verification_required": True,
+                "redirected": False,
+                "url": safe_url(getattr(page, "url", "") or ""),
             }
         if time.time() >= deadline:
             break
@@ -944,6 +1165,7 @@ def wait_login_result(
         "status": None,
         "method": "",
         "has_success": False,
+        "verification_required": False,
         "redirected": False,
         "url": safe_url(getattr(page, "url", "") or ""),
     }
@@ -952,6 +1174,22 @@ def wait_login_result(
 # ---------------------------------------------------------------------------
 # Display name (in-memory only)
 # ---------------------------------------------------------------------------
+
+
+def _uri_params(uri: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    try:
+        parsed = urlparse(uri)
+    except Exception:  # noqa: BLE001
+        return values
+    for part in (parsed.query or "", parsed.fragment or ""):
+        try:
+            for key, items in parse_qs(part).items():
+                if items and isinstance(items[0], str):
+                    values[key] = items[0]
+        except Exception:  # noqa: BLE001
+            continue
+    return values
 
 
 def _access_token_from_authorization(data: Any) -> str | None:
@@ -963,20 +1201,34 @@ def _access_token_from_authorization(data: Any) -> str | None:
     uri = parameters.get("uri") if isinstance(parameters, dict) else None
     if not isinstance(uri, str) or not uri:
         return None
-    try:
-        parsed = urlparse(uri)
-    except Exception:  # noqa: BLE001
-        return None
-    values: dict[str, str] = {}
-    for part in (parsed.query or "", parsed.fragment or ""):
-        try:
-            for key, items in parse_qs(part).items():
-                if items and isinstance(items[0], str):
-                    values[key] = items[0]
-        except Exception:  # noqa: BLE001
-            continue
-    token = values.get("access_token")
+    token = _uri_params(uri).get("access_token")
     return token if isinstance(token, str) and token else None
+
+
+def _access_token_from_token_response(data: Any) -> str | None:
+    if not isinstance(data, dict):
+        return None
+    token = data.get("access_token")
+    if isinstance(token, str) and token:
+        return token
+    return _access_token_from_authorization(data)
+
+
+def page_verification_required(page) -> bool:
+    """True when Riot is showing the emailed-code verification screen."""
+    try:
+        text = page.inner_text("body")
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(text, str):
+        return False
+    lowered = text.lower()
+    return (
+        "verification required" in lowered
+        or "enter the code we've emailed" in lowered
+        or "enter the code we’ve emailed" in lowered
+        or "remember this device for 30 days" in lowered
+    )
 
 
 def display_name_from_userinfo(data: Any) -> dict | None:
@@ -1041,8 +1293,17 @@ def fetch_display_name(client, login_state: dict | None, *, timeout_ms: int = 20
         "stages": {},
         "error": None,
     }
-    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Origin": "https://account.riotgames.com",
+        "Referer": "https://account.riotgames.com/",
+        "User-Agent": REAL_UA,
+    }
     state = login_state or {}
+    verifier = state.get("code_verifier")
+    if not isinstance(verifier, str):
+        verifier = ""
 
     # 1. Exchange the one-time login token for an authenticated session cookie.
     token = state.get("login_token")
@@ -1052,7 +1313,7 @@ def fetch_display_name(client, login_state: dict | None, *, timeout_ms: int = 20
                 LOGIN_TOKEN_URL,
                 data={
                     "authentication_type": "RiotAuth",
-                    "code_verifier": "",
+                    "code_verifier": verifier,
                     "login_token": token,
                     "persist_login": False,
                 },
@@ -1064,26 +1325,64 @@ def fetch_display_name(client, login_state: dict | None, *, timeout_ms: int = 20
         except Exception:  # noqa: BLE001
             out["stages"]["login_token_status"] = 0
 
-    # 2. Authorize the client to obtain a short-lived access token.
+    # 1b. Web SSO fallback: exchange the callback ``code`` with the PKCE
+    # verifier generated for this exact login transaction.
     access_token = None
-    try:
-        resp = client.post(
-            AUTHORIZATION_URL,
-            data={
-                "client_id": "riot-client",
-                "nonce": base64.urlsafe_b64encode(secrets.token_bytes(16)).decode("ascii"),
-                "redirect_uri": "http://localhost/redirect",
-                "response_type": "token id_token",
-                "scope": "account openid",
-            },
-            headers=headers,
-            timeout=timeout_ms,
+    callback = state.get("callback_uri")
+    if not access_token and isinstance(callback, str) and callback and verifier:
+        callback_params = _uri_params(callback)
+        code = callback_params.get("code")
+        expected_state = state.get("state")
+        state_ok = (
+            not expected_state
+            or not callback_params.get("state")
+            or callback_params.get("state") == expected_state
         )
-        out["stages"]["authorization_status"] = int(resp.status)
-        auth_data = _response_json(resp)
-        access_token = _access_token_from_authorization(auth_data)
-    except Exception:  # noqa: BLE001
-        out["stages"]["authorization_status"] = 0
+        if code and state_ok:
+            try:
+                # OAuth token endpoint expects form-encoded parameters.
+                form_headers = {
+                    key: value for key, value in headers.items()
+                    if key.lower() != "content-type"
+                }
+                resp = client.post(
+                    TOKEN_URL,
+                    form={
+                        "grant_type": "authorization_code",
+                        "code": code,
+                        "redirect_uri": WEB_REDIRECT_URI,
+                        "client_id": WEB_CLIENT_ID,
+                        "code_verifier": verifier,
+                    },
+                    headers=form_headers,
+                    timeout=timeout_ms,
+                )
+                out["stages"]["token_status"] = int(resp.status)
+                access_token = _access_token_from_token_response(_response_json(resp))
+                state["callback_uri"] = None
+            except Exception:  # noqa: BLE001
+                out["stages"]["token_status"] = 0
+
+    # 2. Authorize the client to obtain a short-lived access token.
+    if not access_token:
+        try:
+            resp = client.post(
+                AUTHORIZATION_URL,
+                data={
+                    "client_id": "riot-client",
+                    "nonce": base64.urlsafe_b64encode(secrets.token_bytes(16)).decode("ascii").rstrip("="),
+                    "redirect_uri": "http://localhost/redirect",
+                    "response_type": "token id_token",
+                    "scope": "account openid",
+                },
+                headers=headers,
+                timeout=timeout_ms,
+            )
+            out["stages"]["authorization_status"] = int(resp.status)
+            auth_data = _response_json(resp)
+            access_token = _access_token_from_authorization(auth_data)
+        except Exception:  # noqa: BLE001
+            out["stages"]["authorization_status"] = 0
 
     if not access_token:
         out["error"] = "authorization did not return a token"
@@ -1102,6 +1401,21 @@ def fetch_display_name(client, login_state: dict | None, *, timeout_ms: int = 20
     except Exception:  # noqa: BLE001
         out["stages"]["userinfo_status"] = 0
         identity = None
+    if identity is None and callable(getattr(client, "get", None)):
+        try:
+            get_headers = {
+                key: value for key, value in headers.items()
+                if key.lower() != "content-type"
+            }
+            resp = client.get(
+                USERINFO_URL,
+                headers={**get_headers, "Authorization": f"Bearer {access_token}"},
+                timeout=timeout_ms,
+            )
+            out["stages"]["userinfo_status"] = int(resp.status)
+            identity = display_name_from_userinfo(_response_json(resp))
+        except Exception:  # noqa: BLE001
+            pass
 
     if identity is None:
         out["error"] = "userinfo did not include a display name"
@@ -1595,6 +1909,96 @@ def run_challenge(
 # ---------------------------------------------------------------------------
 
 
+def _apply_login_outcome(summary: dict, login: dict) -> int:
+    """Map a login result to a non-zero exit code on every failure mode."""
+    if login.get("verification_required"):
+        summary["error"] = "email verification required"
+        summary["exit_code"] = EXIT_VERIFICATION_REQUIRED
+        return EXIT_VERIFICATION_REQUIRED
+    if login.get("has_success"):
+        summary["exit_code"] = EXIT_OK
+        return EXIT_OK
+    if login.get("error"):
+        summary["error"] = login["error"]
+    elif not login.get("posted"):
+        summary["error"] = "login was not submitted"
+    else:
+        summary["error"] = "login failed"
+    summary["exit_code"] = EXIT_LOGIN_FAILED
+    return EXIT_LOGIN_FAILED
+
+
+def wait_for_verification(page, *, timeout: float = 2.0, poll: float = 0.2) -> bool:
+    """Give the SPA a beat to render the emailed-code screen after a PUT."""
+    deadline = time.time() + max(0.0, float(timeout))
+    while True:
+        if page_verification_required(page):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(max(0.01, min(poll, deadline - time.time())))
+
+
+def handle_login_result(
+    page,
+    context,
+    out_root: Path,
+    summary: dict,
+    events: list[dict],
+    login_requests: list[dict],
+    login_state: dict,
+    login: dict,
+    *,
+    verification_wait: float = 2.0,
+) -> int:
+    """Persist safe login metadata, resolve identity on success, set exit code."""
+    save_page_screenshot(page, out_root / "after_login.png")
+    if not login.get("verification_required") and wait_for_verification(
+        page, timeout=verification_wait
+    ):
+        login["verification_required"] = True
+    safe_events = []
+    for evt in events:
+        safe_evt = {
+            "method": evt.get("method") or "",
+            "status": evt.get("status"),
+            "has_success": bool(evt.get("has_success")),
+        }
+        for key in ("type", "verification_required", "verification_method"):
+            if key in evt:
+                safe_evt[key] = evt[key]
+        if evt.get("error"):
+            safe_evt["error"] = evt["error"]
+        safe_events.append(safe_evt)
+    login["events"] = safe_events
+    write_json(out_root / "login_events.json", safe_events)
+    write_json(out_root / "login_request.json", login_requests)
+    summary["login"] = login
+    summary["login_requests"] = login_requests
+    if login.get("has_success") and not login.get("verification_required"):
+        try:
+            identity = fetch_display_name(context.request, login_state)
+        except Exception as exc:  # noqa: BLE001
+            identity = {
+                "ok": False,
+                "display_name": "",
+                "game_name": "",
+                "tag_line": "",
+                "error": f"identity lookup crashed: {type(exc).__name__}",
+            }
+        summary["display_name"] = identity.get("display_name") or ""
+        summary["account"] = {
+            "game_name": identity.get("game_name") or "",
+            "tag_line": identity.get("tag_line") or "",
+        }
+        summary["identity"] = {
+            "ok": bool(identity.get("ok")),
+            "stages": identity.get("stages") or {},
+            "error": identity.get("error"),
+        }
+    return _apply_login_outcome(summary, login)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -1608,6 +2012,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="click the solver's tiles/points and Verify (default: plan only)",
     )
     parser.add_argument("--headed", action="store_true", help="show the browser")
+    parser.add_argument(
+        "--profile-dir",
+        default=str(DEFAULT_PROFILE_DIR),
+        help=(
+            "dedicated persistent Chrome profile directory (keeps Riot "
+            "device-trust cookies between runs; defaults to LOCALAPPDATA)"
+        ),
+    )
+    parser.add_argument(
+        "--fresh-profile",
+        action="store_true",
+        help="use an ephemeral browser context instead of the persistent profile",
+    )
     parser.add_argument(
         "--timeout",
         type=float,
@@ -1631,6 +2048,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def open_browser_session(
+    playwright,
+    *,
+    headed: bool = False,
+    profile_dir=None,
+    fresh_profile: bool = False,
+):
+    """Return ``(browser, context)``; ``browser`` is ``None`` for persistent."""
+    if fresh_profile:
+        browser = launch_browser(playwright, headed=headed)
+        context_args = {
+            "locale": "en-US",
+            "viewport": {"width": 1280, "height": 900},
+            "user_agent": REAL_UA,
+        }
+        context = browser.new_context(**context_args)
+        return browser, context
+    context = launch_persistent_context(
+        playwright, headed=headed, profile_dir=profile_dir
+    )
+    return None, context
+
+
 def run_session(args: argparse.Namespace) -> tuple[int, dict]:
     user = os.environ.get("RIOT_USER")
     password = os.environ.get("RIOT_PASS")
@@ -1641,12 +2081,15 @@ def run_session(args: argparse.Namespace) -> tuple[int, dict]:
     stamp = time.strftime("%Y%m%d_%H%M%S")
     out_root = Path(args.out) if args.out else ARTIFACT_ROOT / stamp
     out_root.mkdir(parents=True, exist_ok=True)
+    fresh_profile = bool(getattr(args, "fresh_profile", False))
+    profile_dir = getattr(args, "profile_dir", None)
 
     summary: dict = {
         "stamp": stamp,
         "mode": "submit" if args.submit else "capture-only",
         "submit": bool(args.submit),
         "headed": bool(args.headed),
+        "profile": "fresh" if fresh_profile else "persistent",
         "out": str(out_root),
         "family": None,
         "supported": False,
@@ -1664,15 +2107,28 @@ def run_session(args: argparse.Namespace) -> tuple[int, dict]:
 
     code = EXIT_ERROR
     with sync_playwright() as playwright:
-        browser = launch_browser(playwright, headed=args.headed)
-        context = browser.new_context(
-            locale="en-US", viewport={"width": 1280, "height": 900}
+        browser, context = open_browser_session(
+            playwright,
+            headed=args.headed,
+            profile_dir=profile_dir,
+            fresh_profile=fresh_profile,
         )
-        page = context.new_page()
+        pages = list(getattr(context, "pages", []) or [])
+        page = pages[0] if pages else context.new_page()
         events: list[dict] = []
         login_requests: list[dict] = []
-        login_state: dict = {}
+        # Holds PKCE verifier/state plus one-time login token/callback in memory
+        # only; never serialized to artifacts or printed.
+        login_state: dict = make_auth_state()
         page.on("response", make_response_recorder(events, login_state=login_state))
+
+        def _record_callback(request) -> None:
+            try:
+                url = request.url or ""
+            except Exception:  # noqa: BLE001
+                return
+            if is_callback_url(url):
+                login_state["callback_uri"] = url
 
         def _record_login_request(request) -> None:
             try:
@@ -1680,7 +2136,7 @@ def run_session(args: argparse.Namespace) -> tuple[int, dict]:
                 method = str(request.method or "").upper()
             except Exception:  # noqa: BLE001
                 return
-            if "/api/v1/login" not in url or method not in ("PUT", "POST"):
+            if not is_login_endpoint(url) or method not in ("PUT", "POST"):
                 return
             info: dict = {"method": method, "keys": [], "fields": {}}
             try:
@@ -1722,16 +2178,57 @@ def run_session(args: argparse.Namespace) -> tuple[int, dict]:
                 }
             login_requests.append(info)
 
+        page.on("request", _record_callback)
         page.on("request", _record_login_request)
         try:
-            sign_in(page, user, password)
-            frame = wait_challenge(page, timeout=args.timeout)
+            sign_in(page, user, password, auth_state=login_state)
+            # Wait for a visible challenge, an invisible-pass login response,
+            # or the emailed-code verification screen, whichever lands first.
+            deadline = time.time() + max(1.0, float(args.timeout))
+            frame = None
+            while time.time() < deadline:
+                frame = visible_challenge(page)
+                if frame is not None:
+                    break
+                if any(
+                    str(evt.get("method") or "").upper() in ("PUT", "POST")
+                    for evt in events
+                ):
+                    break
+                if page_verification_required(page):
+                    break
+                page.wait_for_timeout(300)
             if frame is None:
-                summary.update(
-                    {"error": "no challenge frame after sign-in", "exit_code": EXIT_NO_CHALLENGE}
+                login = wait_login_result(
+                    page,
+                    events,
+                    timeout=max(8.0, min(float(args.timeout), 25.0)),
                 )
-                print("no challenge frame after sign-in", flush=True)
-                code = EXIT_NO_CHALLENGE
+                if (
+                    login.get("posted")
+                    or login.get("redirected")
+                    or login.get("verification_required")
+                    or page_verification_required(page)
+                ):
+                    code = handle_login_result(
+                        page,
+                        context,
+                        out_root,
+                        summary,
+                        events,
+                        login_requests,
+                        login_state,
+                        login,
+                    )
+                else:
+                    summary.update(
+                        {
+                            "error": "no challenge frame after sign-in",
+                            "exit_code": EXIT_NO_CHALLENGE,
+                        }
+                    )
+                    print("no challenge frame after sign-in", flush=True)
+                    code = EXIT_NO_CHALLENGE
             else:
                 wait_board_ready(page, frame, timeout=max(4.0, float(args.timeout)))
                 # Give the canvas a beat to paint after its DOM node mounts;
@@ -1760,49 +2257,29 @@ def run_session(args: argparse.Namespace) -> tuple[int, dict]:
                     }
                 )
                 if args.submit:
-                    login = wait_login_result(
-                        page,
-                        events,
-                        timeout=max(20.0, float(args.timeout)),
-                    )
-                    save_page_screenshot(page, out_root / "after_login.png")
-                    safe_events = []
-                    for evt in events:
-                        safe_evt = {
-                            "method": evt.get("method") or "",
-                            "status": evt.get("status"),
-                            "has_success": bool(evt.get("has_success")),
-                        }
-                        if evt.get("error"):
-                            safe_evt["error"] = evt["error"]
-                        safe_events.append(safe_evt)
-                    login["events"] = safe_events
-                    write_json(out_root / "login_events.json", safe_events)
-                    write_json(out_root / "login_request.json", login_requests)
-                    summary["login"] = login
-                    summary["login_requests"] = login_requests
-                    if login.get("has_success"):
-                        try:
-                            identity = fetch_display_name(context.request, login_state)
-                        except Exception as exc:  # noqa: BLE001
-                            identity = {
-                                "ok": False,
-                                "display_name": "",
-                                "game_name": "",
-                                "tag_line": "",
-                                "error": f"identity lookup crashed: {type(exc).__name__}",
-                            }
-                        summary["display_name"] = identity.get("display_name") or ""
-                        summary["account"] = {
-                            "game_name": identity.get("game_name") or "",
-                            "tag_line": identity.get("tag_line") or "",
-                        }
-                        summary["identity"] = {
-                            "ok": bool(identity.get("ok")),
-                            "stages": identity.get("stages") or {},
-                            "error": identity.get("error"),
-                        }
-                code = int(summary["exit_code"])
+                    login_passed = bool(result.get("passed")) and bool(result.get("token"))
+                    if login_passed:
+                        login = wait_login_result(
+                            page,
+                            events,
+                            timeout=max(20.0, float(args.timeout)),
+                        )
+                        code = handle_login_result(
+                            page,
+                            context,
+                            out_root,
+                            summary,
+                            events,
+                            login_requests,
+                            login_state,
+                            login,
+                        )
+                    else:
+                        write_json(out_root / "login_events.json", [])
+                        write_json(out_root / "login_request.json", login_requests)
+                        code = int(summary["exit_code"])
+                else:
+                    code = int(summary["exit_code"])
         except Exception as exc:  # noqa: BLE001
             summary.update({"error": repr(exc), "exit_code": EXIT_ERROR})
             print(f"error: {exc!r}", flush=True)
@@ -1812,7 +2289,8 @@ def run_session(args: argparse.Namespace) -> tuple[int, dict]:
             try:
                 context.close()
             finally:
-                browser.close()
+                if browser is not None:
+                    browser.close()
 
     write_json(out_root / "summary.json", sanitize(summary))
     _print_summary(summary)

@@ -35,23 +35,38 @@ from steamgen.riot.board import (
 from steamgen.riot.runner import (
     AUTHORIZATION_URL,
     EXIT_ERROR,
+    EXIT_LOGIN_FAILED,
     EXIT_NO_TARGETS,
     EXIT_OK,
     EXIT_SOLVER_UNAVAILABLE,
     EXIT_UNSUPPORTED,
+    EXIT_VERIFICATION_REQUIRED,
     LOGIN_TOKEN_URL,
     PRIMARY_SELECTOR,
+    TOKEN_URL,
     USERINFO_URL,
+    WEB_CLIENT_ID,
+    WEB_REDIRECT_URI,
     canvas_page_box,
     click_canvas_points,
     display_name_from_userinfo,
     drag_canvas_points,
     fetch_display_name,
     find_primary_button,
+    handle_login_result,
+    is_callback_url,
+    is_login_endpoint,
+    launch_persistent_context,
+    login_url,
+    make_auth_state,
+    make_pkce,
     make_response_recorder,
+    open_browser_session,
     read_board,
     run_challenge,
+    sign_in,
     wait_login_result,
+    wait_for_pass,
     wait_primary_button,
 )
 from steamgen.riot.solvers import (
@@ -947,6 +962,7 @@ def test_response_recorder_keeps_login_token_out_of_events():
         "status": 200,
         "method": "PUT",
         "has_success": True,
+        "type": "response",
     }
     assert events[1]["method"] == "GET"
     assert events[1]["has_success"] is False
@@ -991,8 +1007,8 @@ def test_response_recorder_keeps_safe_error_codes_without_echoing_text():
                 "type": "response",
                 "error": {
                     "captcha": "invalid",
-                    "message": "User errgoubmehdidada: bad password hunter2",
-                    "username": "errgoubmehdidada",
+                    "message": "User demo_account_xyz: bad password hunter2",
+                    "username": "demo_account_xyz",
                 },
             },
         )
@@ -1000,7 +1016,7 @@ def test_response_recorder_keeps_safe_error_codes_without_echoing_text():
     assert events[0]["has_success"] is False
     assert events[0]["error"] == {"type": "response", "error": {"captcha": "invalid"}}
     dumped = json.dumps(events)
-    assert "errgoubmehdidada" not in dumped
+    assert "demo_account_xyz" not in dumped
     assert "hunter2" not in dumped
 
 
@@ -1967,3 +1983,521 @@ def test_odd_row_fail_closed_when_page2_has_no_targets(tmp_path):
     assert len(calls) == 2
     assert len(result["clicks"]) == 1
     assert len(page.mouse_downs()) == 1
+
+
+# ---------------------------------------------------------------------------
+# Web SSO flow, PKCE, persistent profile, login outcomes
+# ---------------------------------------------------------------------------
+
+
+def test_make_pkce_generates_matching_s256_pair():
+    import base64
+    import hashlib
+
+    verifier, challenge = make_pkce()
+    assert 43 <= len(verifier) <= 128
+    expected = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    assert challenge == expected
+    assert make_pkce() != (verifier, challenge)
+
+
+def test_login_url_uses_web_sso_authorize_with_dynamic_pkce():
+    from urllib.parse import parse_qs, urlparse
+
+    state = make_auth_state()
+    url = login_url(state)
+    parsed = urlparse(url)
+    assert parsed.scheme == "https"
+    assert parsed.netloc == "auth.riotgames.com"
+    assert parsed.path == "/authorize"
+    query = parse_qs(parsed.query)
+    assert query["client_id"] == [WEB_CLIENT_ID]
+    assert query["code_challenge"] == [state["code_challenge"]]
+    assert query["code_challenge_method"] == ["S256"]
+    assert query["redirect_uri"] == [WEB_REDIRECT_URI]
+    assert query["response_type"] == ["code"]
+    assert query["scope"] == ["openid account email offline_access"]
+    assert query["state"] == [state["state"]]
+    # The old hand-built authenticate.riotgames.com URL carried platform /
+    # security_profile and made Riot render "Oops! Something went wrong".
+    assert "platform=" not in url
+    assert "security_profile" not in url
+    assert "riot-client" not in url
+    assert "oSeJcRP9spwa2DObSWCdurKSle1hdv1IsYBbtC8AC64" not in url
+    assert "+" not in url
+    # a second build generates a different challenge
+    other = make_auth_state()
+    other_url = login_url(other)
+    assert other_url != url
+    assert other["code_challenge"] != state["code_challenge"]
+
+
+class LoginPage:
+    def __init__(self):
+        self.url = ""
+        self.actions: list[tuple] = []
+
+    def goto(self, url, **kwargs):
+        self.url = url
+        self.actions.append(("goto", url))
+
+    def wait_for_selector(self, selector, **kwargs):
+        pass
+
+    def wait_for_timeout(self, ms):
+        pass
+
+    def fill(self, selector, value):
+        self.actions.append(("fill", selector, value))
+
+    def click(self, selector, **kwargs):
+        self.actions.append(("click", selector))
+
+    def locator(self, selector):
+        class Loc:
+            def count(self):
+                return 0
+
+        return Loc()
+
+
+def test_sign_in_stores_pkce_state_and_submits_once():
+    state: dict = {}
+    page = LoginPage()
+    sign_in(page, "dummy-user", "dummy-pass", wait_ms=0, auth_state=state)
+    assert state["code_verifier"]
+    assert state["code_challenge"]
+    assert "code_challenge=" in page.url
+    assert "client_id=prod-xsso-riotgames" in page.url
+    fills = [a for a in page.actions if a[0] == "fill"]
+    clicks = [a for a in page.actions if a[0] == "click"]
+    assert fills == [
+        ("fill", 'input[data-testid="input-username"]', "dummy-user"),
+        ("fill", 'input[data-testid="input-password"]', "dummy-pass"),
+    ]
+    assert clicks == [("click", 'button[data-testid="btn-signin-submit"]')]
+
+
+def test_sign_in_refuses_oops_page_without_submitting():
+    import pytest
+
+    class OopsPage(LoginPage):
+        def wait_for_selector(self, selector, **kwargs):
+            raise TimeoutError("no form")
+
+        def inner_text(self, selector):
+            return "Oops! Something went wrong Sorry, we're having some trouble right now."
+
+    page = OopsPage()
+    with pytest.raises(RuntimeError, match="Oops! Something went wrong"):
+        sign_in(page, "dummy-user", "dummy-pass", wait_ms=0)
+    assert [a for a in page.actions if a[0] in ("fill", "click")] == []
+
+
+class FakeBrowser:
+    def __init__(self, log):
+        self.log = log
+
+    def new_context(self, **kwargs):
+        self.log.append(("new_context", kwargs))
+        return FakeContext()
+
+
+class FakeContext:
+    pages: list = []
+
+
+class FakePlaywright:
+    def __init__(self):
+        self.calls: list[tuple] = []
+
+    @property
+    def chromium(self):
+        return self
+
+    def launch(self, **kwargs):
+        self.calls.append(("launch", kwargs))
+        return FakeBrowser(self.calls)
+
+    def launch_persistent_context(self, **kwargs):
+        self.calls.append(("persistent", kwargs))
+        return FakeContext()
+
+
+def test_launch_persistent_context_uses_dedicated_profile(tmp_path):
+    profile = tmp_path / "riot-profile"
+    pw = FakePlaywright()
+    ctx = launch_persistent_context(pw, headed=True, profile_dir=profile)
+    assert isinstance(ctx, FakeContext)
+    kind, kwargs = pw.calls[0]
+    assert kind == "persistent"
+    assert kwargs["user_data_dir"] == str(profile)
+    assert profile.is_dir()
+    assert kwargs["headless"] is False
+    assert "Chrome/" in kwargs["user_agent"]
+    assert "HeadlessChrome" not in kwargs["user_agent"]
+    assert "--enable-automation" in kwargs["ignore_default_args"]
+
+
+def test_open_browser_session_fresh_vs_persistent(tmp_path):
+    pw = FakePlaywright()
+    browser, context = open_browser_session(
+        pw, headed=False, profile_dir=tmp_path / "p", fresh_profile=True
+    )
+    assert isinstance(browser, FakeBrowser)
+    assert isinstance(context, FakeContext)
+    assert [c[0] for c in pw.calls] == ["launch", "new_context"]
+    pw2 = FakePlaywright()
+    browser2, context2 = open_browser_session(
+        pw2, headed=False, profile_dir=tmp_path / "p2", fresh_profile=False
+    )
+    assert browser2 is None
+    assert isinstance(context2, FakeContext)
+    assert pw2.calls[0][0] == "persistent"
+
+
+def test_login_endpoint_and_callback_matching():
+    assert is_login_endpoint("https://authenticate.riotgames.com/api/v1/login")
+    assert not is_login_endpoint("https://auth.riotgames.com/api/v1/login-token")
+    assert not is_login_endpoint("https://evil.example/api/v1/login")
+    assert is_callback_url("https://xsso.riotgames.com/redirect?code=abc&state=xyz")
+    assert not is_callback_url("https://xsso.riotgames.com/redirect?state=xyz")
+    assert not is_callback_url("https://evil.example/redirect?code=abc")
+
+
+def test_response_recorder_flags_multifactor_without_leaking_email():
+    events: list[dict] = []
+    state: dict = {}
+    recorder = make_response_recorder(events, login_state=state)
+    recorder(
+        FakeResponse(
+            "https://authenticate.riotgames.com/api/v1/login",
+            status=200,
+            method="PUT",
+            data={
+                "type": "multifactor",
+                "multifactor": {
+                    "method": "email",
+                    "email": "gro**@****.com",
+                    "mode": "auth",
+                },
+            },
+        )
+    )
+    assert events[0]["verification_required"] is True
+    assert events[0]["verification_method"] == "email"
+    assert state == {}
+    assert "gro**" not in json.dumps(events)
+
+
+def test_response_recorder_saves_callback_uri_only_in_memory():
+    events: list[dict] = []
+    state: dict = {}
+    recorder = make_response_recorder(events, login_state=state)
+    callback = "https://xsso.riotgames.com/redirect?code=SECRET-CODE&state=st1"
+    recorder(
+        FakeResponse(
+            "https://authenticate.riotgames.com/api/v1/login",
+            status=200,
+            method="PUT",
+            data={"type": "response", "response": {"parameters": {"uri": callback}}},
+        )
+    )
+    assert events[0]["has_success"] is True
+    assert state["callback_uri"] == callback
+    assert "SECRET-CODE" not in json.dumps(events)
+
+
+def test_wait_login_result_detects_verification_page():
+    class P:
+        url = "https://authenticate.riotgames.com/"
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def inner_text(self, selector):
+            return "Verification Required\nEnter the code we've emailed to gro**@****.com"
+
+    result = wait_login_result(P(), [], timeout=1.0)
+    assert result["posted"] is False
+    assert result["verification_required"] is True
+
+
+def test_wait_login_result_reports_auth_failure_error():
+    class P:
+        url = "https://authenticate.riotgames.com/"
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def inner_text(self, selector):
+            return "Sign in"
+
+    events = [
+        {
+            "path": "/api/v1/login",
+            "status": 200,
+            "method": "PUT",
+            "has_success": False,
+            "type": "auth",
+            "error": {"type": "auth", "error": "auth_failure"},
+        }
+    ]
+    result = wait_login_result(P(), events, timeout=1.0)
+    assert result["posted"] is True
+    assert result["has_success"] is False
+    assert result["error"] == {"type": "auth", "error": "auth_failure"}
+
+
+def test_wait_for_pass_fails_when_iframe_closes_without_token():
+    class P:
+        def evaluate(self, script):
+            return 0
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        @property
+        def frames(self):
+            return []
+
+    res = wait_for_pass(P(), timeout=0.5, poll_ms=10)
+    assert res["passed"] is False
+    assert res["token"] is False
+
+
+class OutcomePage:
+    def __init__(self, text=""):
+        self.text = text
+        self.url = "https://authenticate.riotgames.com/"
+
+    def screenshot(self, path=None):
+        Path(path).write_bytes(b"png")
+
+    def inner_text(self, selector):
+        return self.text
+
+    def wait_for_timeout(self, ms):
+        pass
+
+
+class OutcomeRequest:
+    def __init__(self, *, should_fail=False):
+        self.called = False
+        self.should_fail = should_fail
+
+    def post(self, url, **kwargs):
+        self.called = True
+        if self.should_fail:
+            raise AssertionError("identity lookup must not run")
+        if url == LOGIN_TOKEN_URL:
+            return FakeApiResponse(200, {"ok": True})
+        if url == AUTHORIZATION_URL:
+            uri = "http://localhost/redirect#access_token=SECRET-ACCESS"
+            return FakeApiResponse(
+                200, {"type": "response", "response": {"parameters": {"uri": uri}}}
+            )
+        if url == USERINFO_URL:
+            return FakeApiResponse(
+                200, {"acct": {"game_name": "HiddenFox", "tag_line": "NA1"}}
+            )
+        raise AssertionError(f"unexpected url {url}")
+
+
+class OutcomeContext:
+    def __init__(self, request):
+        self.request = request
+
+
+def test_handle_login_result_auth_failure_sets_nonzero_exit(tmp_path):
+    summary = {"exit_code": EXIT_OK, "error": None}
+    request = OutcomeRequest(should_fail=True)
+    login = {
+        "posted": True,
+        "status": 200,
+        "method": "PUT",
+        "has_success": False,
+        "verification_required": False,
+        "error": {"type": "auth", "error": "auth_failure"},
+    }
+    events = [
+        {
+            "path": "/api/v1/login",
+            "status": 200,
+            "method": "PUT",
+            "has_success": False,
+            "type": "auth",
+            "error": {"type": "auth", "error": "auth_failure"},
+        }
+    ]
+    code = handle_login_result(
+        OutcomePage(),
+        OutcomeContext(request),
+        tmp_path,
+        summary,
+        events,
+        [],
+        {},
+        login,
+        verification_wait=0.0,
+    )
+    assert code == EXIT_LOGIN_FAILED
+    assert summary["exit_code"] == EXIT_LOGIN_FAILED
+    assert request.called is False
+    assert (tmp_path / "login_events.json").is_file()
+
+
+def test_handle_login_result_verification_required_takes_priority(tmp_path):
+    summary = {"exit_code": EXIT_OK, "error": None}
+    request = OutcomeRequest(should_fail=True)
+    login = {
+        "posted": True,
+        "status": 200,
+        "method": "PUT",
+        "has_success": True,
+        "verification_required": True,
+    }
+    code = handle_login_result(
+        OutcomePage(),
+        OutcomeContext(request),
+        tmp_path,
+        summary,
+        [],
+        [],
+        {},
+        login,
+        verification_wait=0.0,
+    )
+    assert code == EXIT_VERIFICATION_REQUIRED
+    assert summary["exit_code"] == EXIT_VERIFICATION_REQUIRED
+    assert summary["error"] == "email verification required"
+    assert request.called is False
+    assert "display_name" not in summary
+
+
+def test_handle_login_result_detects_verification_text_after_login(tmp_path):
+    summary = {"exit_code": EXIT_OK, "error": None}
+    request = OutcomeRequest(should_fail=True)
+    login = {"posted": True, "has_success": True, "verification_required": False}
+    page = OutcomePage(
+        "Verification Required\nEnter the code we've emailed to gro**@****.com"
+    )
+    code = handle_login_result(
+        page,
+        OutcomeContext(request),
+        tmp_path,
+        summary,
+        [],
+        [],
+        {},
+        login,
+        verification_wait=0.2,
+    )
+    assert code == EXIT_VERIFICATION_REQUIRED
+    assert request.called is False
+
+
+def test_handle_login_result_success_resolves_display_name(tmp_path):
+    summary = {"exit_code": EXIT_ERROR, "error": None}
+    request = OutcomeRequest()
+    login = {"posted": True, "has_success": True, "verification_required": False}
+    code = handle_login_result(
+        OutcomePage(),
+        OutcomeContext(request),
+        tmp_path,
+        summary,
+        [],
+        [],
+        {"login_token": "ONE-TIME"},
+        login,
+        verification_wait=0.0,
+    )
+    assert code == EXIT_OK
+    assert summary["exit_code"] == EXIT_OK
+    assert summary["display_name"] == "HiddenFox#NA1"
+    assert request.called is True
+    dumped = json.dumps(summary)
+    assert "ONE-TIME" not in dumped
+    assert "SECRET-ACCESS" not in dumped
+
+
+class FormTokenClient:
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    def post(self, url, *, data=None, form=None, headers=None, timeout=None):
+        self.calls.append({"url": url, "data": data, "form": form, "headers": headers or {}})
+        if url == TOKEN_URL:
+            return FakeApiResponse(200, {"access_token": "SECRET-ACCESS"})
+        if url == USERINFO_URL:
+            return FakeApiResponse(
+                200, {"acct": {"game_name": "HiddenFox", "tag_line": "NA1"}}
+            )
+        raise AssertionError(f"unexpected url {url}")
+
+
+def test_fetch_display_name_exchanges_callback_code_with_pkce_verifier():
+    state = make_auth_state()
+    state["callback_uri"] = (
+        "https://xsso.riotgames.com/redirect?code=SECRET-CODE&state="
+        f"{state['state']}"
+    )
+    client = FormTokenClient()
+    identity = fetch_display_name(client, state)
+    assert identity["ok"] is True
+    assert identity["display_name"] == "HiddenFox#NA1"
+    assert state["callback_uri"] is None
+    assert [c["url"] for c in client.calls] == [TOKEN_URL, USERINFO_URL]
+    token_call = client.calls[0]
+    assert token_call["form"]["grant_type"] == "authorization_code"
+    assert token_call["form"]["code"] == "SECRET-CODE"
+    assert token_call["form"]["code_verifier"] == state["code_verifier"]
+    assert token_call["form"]["redirect_uri"] == WEB_REDIRECT_URI
+    assert token_call["form"]["client_id"] == WEB_CLIENT_ID
+    assert client.calls[1]["headers"]["Authorization"] == "Bearer SECRET-ACCESS"
+    dumped = json.dumps(identity)
+    assert "SECRET-CODE" not in dumped
+    assert "SECRET-ACCESS" not in dumped
+    assert state["code_verifier"] not in dumped
+
+
+def test_fetch_display_name_rejects_callback_with_wrong_state():
+    state = make_auth_state()
+    state["callback_uri"] = (
+        "https://xsso.riotgames.com/redirect?code=SECRET-CODE&state=wrong-state"
+    )
+
+    class NoTokenClient:
+        def __init__(self):
+            self.urls: list[str] = []
+
+        def post(self, url, **kwargs):
+            self.urls.append(url)
+            if url == TOKEN_URL:
+                raise AssertionError("wrong-state callback must not be exchanged")
+            if url == AUTHORIZATION_URL:
+                return FakeApiResponse(200, {"type": "auth"})
+            raise AssertionError(f"unexpected url {url}")
+
+    client = NoTokenClient()
+    identity = fetch_display_name(client, state)
+    assert identity["ok"] is False
+    assert client.urls == [AUTHORIZATION_URL]
+    assert state["callback_uri"] == (
+        "https://xsso.riotgames.com/redirect?code=SECRET-CODE&state=wrong-state"
+    )
+
+
+def test_fetch_display_name_login_token_uses_pkce_verifier():
+    state = make_auth_state()
+    state["login_token"] = "ONE-TIME"
+    client = FakeRequestClient()
+    identity = fetch_display_name(client, state)
+    assert identity["ok"] is True
+    assert client.calls[0]["url"] == LOGIN_TOKEN_URL
+    assert client.calls[0]["data"]["code_verifier"] == state["code_verifier"]
+    assert state["login_token"] is None

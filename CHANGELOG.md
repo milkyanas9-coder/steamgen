@@ -7,6 +7,27 @@ the package is not yet tagged.
 
 ### Added
 
+- Riot web-SSO login path and dedicated persistent Chrome profile.  The runner
+  now starts at `auth.riotgames.com/authorize` with a fresh PKCE
+  `code_verifier`/S256 `code_challenge` and `state` per run (the old
+  hand-built `authenticate.riotgames.com/login?client_id=riot-client` URL with
+  a static challenge was rejected as `auth_failure`).  It lets Riot redirect
+  to the correctly encoded sign-in form, keeps a per-user profile under
+  `%LOCALAPPDATA%\steamgen\riot-profile` (never the user's browser profile) so
+  trusted-device cookies survive, detects invisible-hCaptcha passes, and
+  refuses to type credentials into Riot's "Oops! Something went wrong" page.
+  New `--profile-dir` / `--fresh-profile` options and realistic headless UA.
+- `scripts/live/riot_client_alias.py`: no-browser/no-OTP fallback that reads
+  the Riot ID of the account already signed into Riot Client from its local
+  loopback API (lockfile password and tokens stay in memory; only
+  `game_name#tag_line` is printed).  On this machine Riot Client was signed
+  into a different login/account than the browser-login account, so the Riot
+  ID it returned must not be attributed to the browser account without
+  operator confirmation.
+- Riot runner tests for PKCE generation, web-SSO URL shape, persistent-profile
+  configuration, exact `/api/v1/login` matching, multifactor detection,
+  callback-code PKCE exchange and login exit codes (`auth_failure` → `7`,
+  email verification → `8`, success → `0`).
 - Riot hCaptcha `electricity` canvas family (`FAMILY_ELECTRICITY`,
   `classify_board` prompt regex + large-canvas check, `build_plan` with
   `solver="icons"`, `analyze_electricity_board` bridge to

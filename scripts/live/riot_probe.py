@@ -19,13 +19,15 @@ element.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
+import secrets
 import sys
 import time
-import uuid
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "src") not in sys.path:
@@ -35,8 +37,6 @@ from playwright.sync_api import sync_playwright  # noqa: E402
 
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 OUT = ROOT / "artifacts" / "runs" / "riot_probe"
-REDIRECT = quote("riotclient://auth/v1/{login_token}", safe="")
-SDK = "26.10.4.3c6410354b7e52f773772d9025b1c68dd048298c"
 CHALLENGE_JS = r"""
 () => {
   const R = (e) => {
@@ -84,14 +84,24 @@ CHALLENGE_JS = r"""
 
 
 def login_url() -> str:
-    return (
-        "https://authenticate.riotgames.com/login"
-        "?client_id=riot-client&locale=en_US"
-        f"&redirect_uri={REDIRECT}"
-        "&platform=windows&remember=true&riot_theme=riot"
-        "&riotclient_product_id=&riotclient_patchline=KeystoneFoundationLiveWin"
-        f"&riotclient_session_id={uuid.uuid4()}&sdk_version={SDK}"
-        "&method=riot_identity&code_challenge=oSeJcRP9spwa2DObSWCdurKSle1hdv1IsYBbtC8AC64"
+    """Web SSO authorize URL with a fresh PKCE pair (matches the runner)."""
+    verifier = secrets.token_urlsafe(64)
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    return "https://auth.riotgames.com/authorize?" + urlencode(
+        {
+            "client_id": "prod-xsso-riotgames",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "redirect_uri": "https://xsso.riotgames.com/redirect",
+            "response_type": "code",
+            "scope": "openid account email offline_access",
+            "state": secrets.token_hex(13),
+        },
+        quote_via=quote,
     )
 
 

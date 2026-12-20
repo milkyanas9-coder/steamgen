@@ -222,10 +222,24 @@ $env:RIOT_USER = "..."; $env:RIOT_PASS = "..."
 ```
 
 Options: `--headed`, `--timeout <s>` (challenge/login wait, default 20),
-`--max-pages <n>` (canvas pages when submitting, default 3), `--out <dir>`.
-The runner launches the installed system Chrome headless via Playwright
-(`ignore_default_args=["--enable-automation"]`), fills the login form, clicks
-`btn-signin-submit` once and waits for the `frame=challenge` iframe.
+`--max-pages <n>` (canvas pages when submitting, default 3), `--out <dir>`,
+`--profile-dir <dir>` (default `%LOCALAPPDATA%\steamgen\riot-profile`) and
+`--fresh-profile` (ephemeral in-memory browser context).  The runner launches
+the installed system Chrome via Playwright (`ignore_default_args=
+["--enable-automation"]`, realistic Chrome UA).  By default it uses a
+*dedicated persistent profile* (never the user's
+brave/Chrome profile) so Riot's trusted-device cookies survive between runs;
+treat that profile like a credential and never commit it.  It starts at the
+real web SSO authorize URL (`auth.riotgames.com/authorize?...`) with a fresh
+PKCE `code_verifier`/S256 `code_challenge` and `state` per run (stored in
+memory only), lets Riot's server redirect to the correctly encoded
+`authenticate.riotgames.com/login?...` form, fills it, ticks “Stay signed
+in”, clicks `btn-signin-submit` once and waits for the `frame=challenge`
+iframe or for an invisible-pass login response.  Hand-building the
+`authenticate.riotgames.com` URL is avoided: extra `platform`/
+`security_profile` parameters made Riot answer with “Oops! Something went
+wrong” instead of the sign-in form, and the runner now refuses to type
+credentials into that page.
 
 - **Capture-only (default):** classifies the board (`size_grid`,
   `electricity`, `animal_scene`, `shape_drag` or `odd_row`), runs the
@@ -241,29 +255,60 @@ The runner launches the installed system Chrome headless via Playwright
   Verify it polls for a real `h-captcha-response` token (length ≥ 100), then
   waits up to `max(20 s, --timeout)` for the actual login submission
   (`PUT`/`POST /api/v1/login`; a plain `GET /api/v1/login` is page traffic and
-  is ignored) and reports only safe status/error metadata (no token/cookie
-  values).  `after_login.png` and `login_events.json` are saved for
-  diagnosis.
+  is ignored, as is `/api/v1/login-token`).  If Riot passes hCaptcha
+  invisibly (no visible challenge frame), the runner goes straight to waiting
+  for that login response.  It reports only safe status/error metadata (no
+  token/cookie/verifier values), detects the emailed-code “Verification
+  Required” state, and resolves the display name only after a real login
+  success (one-time `login_token` or PKCE callback code exchange to
+  `/userinfo`).  `after_login.png`, `login_events.json` and
+  `login_request.json` are saved for diagnosis.
+
+Email verification: Riot may require a six-digit code emailed for a new or
+unverified device (`Remember this device for 30 days`).  Complete that step
+once interactively in the dedicated profile (e.g. a `--headed` run) so later
+runs can reuse the trusted device; the runner never attempts to bypass MFA or
+click Send/Resend automatically.  If the code screen appears, the run exits
+with code `8` and leaves the browser state for the operator.
+
+Alternative without a browser/OTP: if Riot Client is installed **and signed
+in**, its loopback API exposes the current account's Riot ID.  This only works
+for the account already signed into Riot Client (it cannot log in another
+account), and the lockfile password/tokens stay in memory:
+
+```powershell
+.venv\Scripts\python.exe scripts\live\riot_client_alias.py
+.venv\Scripts\python.exe scripts\live\riot_client_alias.py --json
+```
+
+It prints `game_name#tag_line` only.  On this machine Riot Client was signed
+into a different account than the browser-run account, so always confirm which
+account the operator wants before reporting the returned Riot ID.
 
 Artifacts per run in `artifacts/runs/riot_solve/<stamp>/`: `page.png`,
 `frame.png`, `board.json`, `analysis.json` (when solved), `plan.json`,
 `result.json`, `summary.json`; animal boards also save `canvas.png`.
 
-Exit codes: `0` plan ready / passed, `1` error or failed submit, `2` missing
-credentials, `3` unsupported family, `4` solver unavailable, `5` solver
-returned no targets, `6` no challenge frame.
+Exit codes: `0` plan ready / passed / login succeeded, `1` error or failed
+submit, `2` missing credentials, `3` unsupported family, `4` solver
+unavailable, `5` solver returned no targets, `6` no challenge/login outcome,
+`7` login failed (`auth_failure` and similar), `8` email verification
+required.  A failed login never exits `0`; hCaptcha passing is not treated as
+authentication success.
 
 Prototype banks (loaded lazily by the solvers): `artifacts/riot_prototypes/`
 (animal stickers, rebuilt by `scripts/research/riot_build_prototypes.py`) and
 `artifacts/riot_grid_prototypes/` (grid objects, rebuilt by
 `scripts/research/riot_build_grid_prototypes.py`).  Family details and replay
-scripts are in `docs/CHALLENGE_TYPES.md` §9.  Live status 2026-12-19: live
-`--submit` runs solved the `size_grid` hCaptcha (`token=true`, `passed=true`)
-and issued the real `PUT /api/v1/login`; Riot answered HTTP 200
-`{"type":"auth","error":"auth_failure"}` (“username or password may be
-incorrect”) for the operator-supplied credentials, so no display name was
-returned.  Capture-only live run before that detected `size_grid` with 9
-tiles + reference and made **0 clicks**.
+scripts are in `docs/CHALLENGE_TYPES.md` §9.  Live status 2026-12-19: the
+operator's credentials were confirmed valid by a successful manual login in
+Brave, which reached Riot's emailed-code verification screen; earlier runner
+runs used a hardcoded native `riot-client` URL with static PKCE and got HTTP
+200 `{"type":"auth","error":"auth_failure"}` after solving the `size_grid`
+hCaptcha.  The runner now uses the web SSO flow with dynamic PKCE, a
+dedicated persistent profile, invisible-pass handling and explicit
+verification-required/exit-code reporting.  Capture-only live run detected
+`size_grid` with 9 tiles + reference and made **0 clicks**.
 
 ---
 
