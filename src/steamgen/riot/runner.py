@@ -1,12 +1,25 @@
-"""Riot Games sign-in + hCaptcha runner (Playwright, system Chrome).
+"""Riot Games sign-in + hCaptcha runner (system Chrome).
 
-The flow opens Riot's real web SSO sign-in page (``prod-xsso-riotgames``)
-with a fresh PKCE pair/state per run, fills the credentials supplied through
-``RIOT_USER`` / ``RIOT_PASS``, submits once and waits for hCaptcha's visible
-challenge iframe (or handles an invisible pass straight from the login
-response).  The challenge is then classified and analysed.  Without
-``--submit`` nothing is clicked on the board: the runner records the exact
-plan it *would* execute.
+Two engines are available:
+
+``--native`` (recommended for real logins, Windows)
+    Launches plain system Chrome on a dedicated persistent profile (no
+    Playwright/CDP, no automation flags) at ``https://account.riotgames.com/``
+    and fills/submits the Riot sign-in form with OS-level keyboard/mouse
+    input.  The invisible hCaptcha passes without a challenge (CDP-controlled
+    browsers trigger a visible challenge and Riot answers ``auth_failure``
+    even for valid credentials) and the runner stops at the emailed-code
+    ``Verification Required`` screen, leaving that window open for the
+    operator.  Never submits more than once.
+
+``playwright`` (default, hCaptcha board research)
+    Opens Riot's web SSO sign-in page (``prod-xsso-riotgames``) with a fresh
+    PKCE pair/state per run, fills the credentials supplied through
+    ``RIOT_USER`` / ``RIOT_PASS``, submits once and waits for hCaptcha's visible
+    challenge iframe (or handles an invisible pass straight from the login
+    response).  The challenge is then classified and analysed.  Without
+    ``--submit`` nothing is clicked on the board: the runner records the exact
+    plan it *would* execute.
 
 Supported boards
 ----------------
@@ -86,6 +99,18 @@ from steamgen.riot.board import (
     sanitize,
     strip_media,
 )
+from steamgen.riot.native_chrome import (
+    COORD_PASSWORD,
+    COORD_REMEMBER,
+    COORD_SUBMIT,
+    COORD_USERNAME,
+    REDACT_FORM_BOX,
+    REDACT_POPUP_BOX,
+    SIGNIN_TITLE,
+    VERIFICATION_TITLE,
+    NativeChrome,
+    available as native_available,
+)
 from steamgen.riot.solvers import DEFAULT_ANALYZERS, SolverUnavailable
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -117,6 +142,14 @@ DEFAULT_PROFILE_DIR = (
     / "steamgen"
     / "riot-profile"
 )
+# Dedicated profile for the native (non-CDP) login path; kept separate from
+# the Playwright profile so browser-trust state is not mixed.
+NATIVE_PROFILE_DIR = (
+    Path(os.environ.get("LOCALAPPDATA") or str(Path.home()))
+    / "steamgen"
+    / "riot-profile-native"
+)
+NATIVE_ACCOUNT_URL = "https://account.riotgames.com/"
 
 USER_SELECTOR = 'input[data-testid="input-username"]'
 PASS_SELECTOR = 'input[data-testid="input-password"]'
@@ -2010,6 +2043,204 @@ def handle_login_result(
     return _apply_login_outcome(summary, login)
 
 
+def _native_snapshot(chrome, name: str, redact) -> None:
+    """Save a redacted diagnostic snapshot; never let it abort the login."""
+    try:
+        chrome.snapshot(name, redact=redact)
+    except Exception:  # noqa: BLE001 - diagnostics are best-effort
+        pass
+
+
+def run_native_session(
+    args: argparse.Namespace,
+    user: str,
+    password: str,
+    out_root: Path,
+    summary: dict,
+) -> int:
+    """Plain-Chrome (no CDP) login via OS input; stop at the email gate.
+
+    A CDP-controlled browser always triggers hCaptcha's visible challenge and
+    Riot answers ``auth_failure`` even for valid credentials.  This path
+    launches system Chrome exactly like a user would (dedicated persistent
+    profile, no automation flags), types the credentials with real OS input
+    only while the window is foreground, clicks Sign In exactly once, and
+    stops when the window title shows Riot's emailed-code verification screen.
+    That window is left open for the operator; every other outcome closes it.
+    """
+    summary["engine"] = "native"
+    summary["profile"] = "persistent"
+    if getattr(args, "fresh_profile", False):
+        summary.update(
+            {
+                "error": (
+                    "--fresh-profile cannot be used with --native "
+                    "(a dedicated persistent profile is required)"
+                ),
+                "exit_code": EXIT_ERROR,
+            }
+        )
+        print(summary["error"], flush=True)
+        return EXIT_ERROR
+    if not native_available():
+        summary.update(
+            {
+                "error": "native Chrome login is only available on Windows",
+                "exit_code": EXIT_ERROR,
+            }
+        )
+        print(summary["error"], flush=True)
+        return EXIT_ERROR
+
+    profile_dir = (
+        Path(args.profile_dir)
+        if getattr(args, "profile_dir", None)
+        else NATIVE_PROFILE_DIR
+    )
+    redact = (REDACT_FORM_BOX, REDACT_POPUP_BOX)
+    timeout = max(1.0, float(getattr(args, "timeout", 20.0)))
+    form_timeout = max(25.0, timeout)
+    chrome = None
+    leave_open = False
+    try:
+        chrome = NativeChrome.launch(
+            profile_dir,
+            NATIVE_ACCOUNT_URL,
+            out_root,
+            chrome_path=CHROME,
+            window_timeout=form_timeout,
+        )
+        if not chrome.wait_for_title(SIGNIN_TITLE, timeout=form_timeout):
+            _native_snapshot(chrome, "native_loaded.png", redact)
+            summary.update(
+                {
+                    "error": (
+                        "Riot sign-in form did not load; refusing to submit "
+                        "credentials"
+                    ),
+                    "exit_code": EXIT_ERROR,
+                }
+            )
+            print(summary["error"], flush=True)
+            return EXIT_ERROR
+        if not chrome.focus():
+            summary.update(
+                {
+                    "error": (
+                        "could not focus the dedicated Chrome window; "
+                        "refusing to type credentials"
+                    ),
+                    "exit_code": EXIT_ERROR,
+                }
+            )
+            print(summary["error"], flush=True)
+            return EXIT_ERROR
+        _native_snapshot(chrome, "native_ready.png", redact)
+
+        if not args.submit:
+            summary["login"] = {
+                "posted": False,
+                "verification_required": False,
+                "engine": "native",
+                "events": [],
+            }
+            summary["login_requests"] = []
+            write_json(out_root / "login_events.json", [])
+            write_json(out_root / "login_request.json", [])
+            summary["exit_code"] = EXIT_OK
+            print(
+                "native capture-only: Riot sign-in form loaded; credentials "
+                "not entered (pass --submit to sign in once)",
+                flush=True,
+            )
+            return EXIT_OK
+
+        for label, coord, value in (
+            ("username", COORD_USERNAME, user),
+            ("password", COORD_PASSWORD, password),
+        ):
+            if not chrome.click_ref(*coord) or not chrome.type_text(value):
+                summary.update(
+                    {
+                        "error": (
+                            f"could not fill the {label} field safely; "
+                            "aborted before submit"
+                        ),
+                        "exit_code": EXIT_ERROR,
+                    }
+                )
+                print(summary["error"], flush=True)
+                return EXIT_ERROR
+        if not chrome.click_ref(*COORD_REMEMBER):
+            summary.update(
+                {
+                    "error": (
+                        "could not click 'Stay signed in'; aborted before submit"
+                    ),
+                    "exit_code": EXIT_ERROR,
+                }
+            )
+            print(summary["error"], flush=True)
+            return EXIT_ERROR
+        _native_snapshot(chrome, "native_filled.png", redact)
+
+        if not chrome.click_ref(*COORD_SUBMIT):
+            summary.update(
+                {
+                    "error": "could not click Sign In; nothing was submitted",
+                    "exit_code": EXIT_ERROR,
+                }
+            )
+            print(summary["error"], flush=True)
+            return EXIT_ERROR
+
+        # Exactly one submission; never re-click on timeout or error.
+        verification = chrome.wait_for_title(VERIFICATION_TITLE, timeout=timeout)
+
+        if verification:
+            _native_snapshot(chrome, "native_verification.png", redact)
+            summary["login"] = {
+                "posted": True,
+                "verification_required": True,
+                "verification_method": "email",
+                "engine": "native",
+                "events": [],
+            }
+            summary["login_requests"] = []
+            write_json(out_root / "login_events.json", [])
+            write_json(out_root / "login_request.json", [])
+            summary["pid"] = int(chrome.pid)
+            summary["error"] = "email verification required"
+            summary["exit_code"] = EXIT_VERIFICATION_REQUIRED
+            leave_open = True
+            print(
+                "Verification Required reached; Chrome left open for the "
+                f"operator to enter the emailed code (pid {chrome.pid})",
+                flush=True,
+            )
+            return EXIT_VERIFICATION_REQUIRED
+
+        _native_snapshot(chrome, "native_after_login.png", redact)
+        summary.update(
+            {
+                "error": "login did not reach the email verification screen",
+                "exit_code": EXIT_LOGIN_FAILED,
+            }
+        )
+        print(summary["error"], flush=True)
+        return EXIT_LOGIN_FAILED
+    except Exception as exc:  # noqa: BLE001
+        summary.update({"error": repr(exc), "exit_code": EXIT_ERROR})
+        print(f"error: {exc!r}", flush=True)
+        return EXIT_ERROR
+    finally:
+        if chrome is not None and not leave_open:
+            try:
+                chrome.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -2022,19 +2253,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="click the solver's tiles/points and Verify (default: plan only)",
     )
+    parser.add_argument(
+        "--native",
+        action="store_true",
+        help=(
+            "log in with a plain Chrome window driven by OS-level input "
+            "(no Playwright/CDP); hCaptcha passes invisibly and the run stops "
+            "at Riot's emailed-code screen. Windows only; needs --submit to "
+            "type credentials and submit once."
+        ),
+    )
     parser.add_argument("--headed", action="store_true", help="show the browser")
     parser.add_argument(
         "--profile-dir",
-        default=str(DEFAULT_PROFILE_DIR),
+        default=None,
         help=(
             "dedicated persistent Chrome profile directory (keeps Riot "
-            "device-trust cookies between runs; defaults to LOCALAPPDATA)"
+            "device-trust cookies between runs; defaults to "
+            "%LOCALAPPDATA%\\steamgen\\riot-profile for Playwright and "
+            "%LOCALAPPDATA%\\steamgen\\riot-profile-native for --native)"
         ),
     )
     parser.add_argument(
         "--fresh-profile",
         action="store_true",
-        help="use an ephemeral browser context instead of the persistent profile",
+        help=(
+            "use an ephemeral browser context instead of the persistent "
+            "profile (Playwright engine only)"
+        ),
     )
     parser.add_argument(
         "--timeout",
@@ -2100,6 +2346,7 @@ def run_session(args: argparse.Namespace) -> tuple[int, dict]:
         "mode": "submit" if args.submit else "capture-only",
         "submit": bool(args.submit),
         "headed": bool(args.headed),
+        "engine": "native" if getattr(args, "native", False) else "playwright",
         "profile": "fresh" if fresh_profile else "persistent",
         "out": str(out_root),
         "family": None,
@@ -2113,6 +2360,12 @@ def run_session(args: argparse.Namespace) -> tuple[int, dict]:
         "error": None,
         "exit_code": EXIT_ERROR,
     }
+
+    if getattr(args, "native", False):
+        code = run_native_session(args, user, password, out_root, summary)
+        write_json(out_root / "summary.json", sanitize(summary))
+        _print_summary(summary)
+        return code, summary
 
     from playwright.sync_api import sync_playwright  # noqa: PLC0415
 
@@ -2358,6 +2611,7 @@ __all__ = [
     "main",
     "read_board",
     "run_challenge",
+    "run_native_session",
     "run_session",
     "safe_url",
     "sign_in",

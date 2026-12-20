@@ -2645,3 +2645,259 @@ def test_fetch_display_name_login_token_uses_pkce_verifier():
     assert client.calls[0]["url"] == LOGIN_TOKEN_URL
     assert client.calls[0]["data"]["code_verifier"] == state["code_verifier"]
     assert state["login_token"] is None
+
+
+class FakeNativeChrome:
+    """Scripted stand-in for the plain-Chrome OS-input driver."""
+
+    plan: dict = {}
+    last = None
+
+    def __init__(self):
+        self.pid = 4321
+        self.events: list[tuple] = []
+        self.clicks: list[tuple] = []
+        self.typed: list[str] = []
+        self.closed = False
+        self.launch_args = None
+
+    @classmethod
+    def launch(cls, profile_dir, url, out_dir, *, chrome_path, window_timeout):
+        inst = cls()
+        inst.launch_args = (profile_dir, url, out_dir, chrome_path, window_timeout)
+        cls.last = inst
+        return inst
+
+    def _plan(self):
+        return type(self).plan
+
+    def wait_for_title(self, prefix, *, timeout=30.0):
+        self.events.append(("wait", prefix))
+        return self._plan().get("titles", {}).get(prefix, True)
+
+    def focus(self):
+        self.events.append(("focus",))
+        return self._plan().get("focus", True)
+
+    def click_ref(self, ix, iy):
+        self.events.append(("click", ix, iy))
+        self.clicks.append((ix, iy))
+        if self._plan().get("fail_click_at") == len(self.clicks) - 1:
+            return False
+        return True
+
+    def type_text(self, text):
+        self.events.append(("type", text))
+        self.typed.append(text)
+        return self._plan().get("type_ok", True)
+
+    def snapshot(self, name, *, redact=()):
+        self.events.append(("snapshot", name, tuple(redact)))
+        return None
+
+    def close(self):
+        self.events.append(("close",))
+        self.closed = True
+
+
+def _run_native(tmp_path, monkeypatch, plan, extra_args=()):
+    import steamgen.riot.runner as rr
+
+    FakeNativeChrome.plan = plan
+    FakeNativeChrome.last = None
+    monkeypatch.setattr(rr, "NativeChrome", FakeNativeChrome)
+    monkeypatch.setenv("RIOT_USER", "dummy-user")
+    monkeypatch.setenv("RIOT_PASS", "dummy-pass-123")
+    out = tmp_path / "out"
+    profile = tmp_path / "native-profile"
+    args = rr.parse_args(
+        [
+            "--native",
+            "--out",
+            str(out),
+            "--profile-dir",
+            str(profile),
+            *extra_args,
+        ]
+    )
+    code, summary = rr.run_session(args)
+    return rr, code, summary, out, profile, FakeNativeChrome.last
+
+
+def test_native_session_submits_once_and_stops_at_verification(tmp_path, monkeypatch):
+    from steamgen.riot.native_chrome import (
+        COORD_PASSWORD,
+        COORD_REMEMBER,
+        COORD_SUBMIT,
+        COORD_USERNAME,
+        VERIFICATION_TITLE,
+    )
+
+    rr, code, summary, out, profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {"titles": {"Sign in": True, VERIFICATION_TITLE: True}},
+        ("--submit", "--timeout", "1"),
+    )
+    assert code == EXIT_VERIFICATION_REQUIRED == 8
+    assert chrome is not None
+    prof, url, outdir, chrome_path, _ = chrome.launch_args
+    assert prof == profile
+    assert url == rr.NATIVE_ACCOUNT_URL == "https://account.riotgames.com/"
+    assert outdir == out
+    assert chrome_path == rr.CHROME
+    assert chrome.typed == ["dummy-user", "dummy-pass-123"]
+    assert chrome.clicks == [
+        COORD_USERNAME,
+        COORD_PASSWORD,
+        COORD_REMEMBER,
+        COORD_SUBMIT,
+    ]
+    assert chrome.clicks.count(COORD_SUBMIT) == 1
+    actions = [e[0] for e in chrome.events if e[0] != "wait"]
+    assert actions == [
+        "focus",
+        "snapshot",
+        "click",
+        "type",
+        "click",
+        "type",
+        "click",
+        "snapshot",
+        "click",
+        "snapshot",
+    ]
+    names = [e[1] for e in chrome.events if e[0] == "snapshot"]
+    assert names == [
+        "native_ready.png",
+        "native_filled.png",
+        "native_verification.png",
+    ]
+    # Snapshot redactions are always passed so credentials/email never persist.
+    for evt in chrome.events:
+        if evt[0] == "snapshot":
+            assert len(evt[2]) == 2
+    # Verification gate leaves the window open for the operator.
+    assert chrome.closed is False
+    assert summary["engine"] == "native"
+    assert summary["login"]["posted"] is True
+    assert summary["login"]["verification_required"] is True
+    assert summary["error"] == "email verification required"
+    assert summary["exit_code"] == EXIT_VERIFICATION_REQUIRED
+    saved = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert saved["login"]["verification_required"] is True
+    assert json.loads((out / "login_events.json").read_text(encoding="utf-8")) == []
+    assert json.loads((out / "login_request.json").read_text(encoding="utf-8")) == []
+    for path in out.rglob("*"):
+        if path.is_file():
+            blob = path.read_bytes()
+            assert b"dummy-pass-123" not in blob
+            assert b"dummy-user" not in blob
+
+
+def test_native_capture_only_loads_form_without_typing_or_clicking(tmp_path, monkeypatch):
+    rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {"titles": {"Sign in": True}},
+    )
+    assert code == EXIT_OK
+    assert chrome.typed == []
+    assert chrome.clicks == []
+    assert [e[1] for e in chrome.events if e[0] == "snapshot"] == ["native_ready.png"]
+    assert chrome.closed is True
+    assert summary["login"]["posted"] is False
+    assert summary["error"] is None
+
+
+def test_native_focus_failure_refuses_to_type_or_submit(tmp_path, monkeypatch):
+    rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {"titles": {"Sign in": True}, "focus": False},
+        ("--submit",),
+    )
+    assert code == EXIT_ERROR
+    assert chrome.typed == []
+    assert chrome.clicks == []
+    assert chrome.closed is True
+    assert "focus" in summary["error"]
+
+
+def test_native_refuses_when_signin_form_does_not_load(tmp_path, monkeypatch):
+    rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {"titles": {"Sign in": False}},
+        ("--submit",),
+    )
+    assert code == EXIT_ERROR
+    assert chrome.typed == []
+    assert chrome.clicks == []
+    assert [e[1] for e in chrome.events if e[0] == "snapshot"] == [
+        "native_loaded.png"
+    ]
+    assert chrome.closed is True
+    assert "did not load" in summary["error"]
+
+
+def test_native_timeout_after_submit_never_retries_and_closes(tmp_path, monkeypatch):
+    from steamgen.riot.native_chrome import COORD_SUBMIT, VERIFICATION_TITLE
+
+    rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {"titles": {"Sign in": True, VERIFICATION_TITLE: False}},
+        ("--submit", "--timeout", "1"),
+    )
+    assert code == EXIT_LOGIN_FAILED
+    assert [c for c in chrome.clicks if c == COORD_SUBMIT] == [COORD_SUBMIT]
+    assert [e[1] for e in chrome.events if e[0] == "snapshot"] == [
+        "native_ready.png",
+        "native_filled.png",
+        "native_after_login.png",
+    ]
+    assert chrome.closed is True
+    assert "login" not in summary
+    assert "verification" in summary["error"]
+
+
+def test_native_rejects_fresh_profile_without_launching(tmp_path, monkeypatch):
+    import steamgen.riot.runner as rr
+
+    class ExplodingChrome:
+        @classmethod
+        def launch(cls, *args, **kwargs):
+            raise AssertionError("must not launch with --fresh-profile")
+
+    monkeypatch.setattr(rr, "NativeChrome", ExplodingChrome)
+    monkeypatch.setenv("RIOT_USER", "dummy-user")
+    monkeypatch.setenv("RIOT_PASS", "dummy-pass-123")
+    out = tmp_path / "out"
+    args = rr.parse_args(
+        [
+            "--native",
+            "--submit",
+            "--fresh-profile",
+            "--out",
+            str(out),
+            "--profile-dir",
+            str(tmp_path / "p"),
+        ]
+    )
+    code, summary = rr.run_session(args)
+    assert code == EXIT_ERROR
+    assert "--fresh-profile" in summary["error"]
+    assert summary["engine"] == "native"
+    saved = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert "--fresh-profile" in saved["error"]
+
+
+def test_parse_args_native_flag_opt_in():
+    import steamgen.riot.runner as rr
+
+    assert rr.parse_args([]).native is False
+    args = rr.parse_args(["--native", "--submit"])
+    assert args.native is True
+    assert args.submit is True
+    assert args.profile_dir is None

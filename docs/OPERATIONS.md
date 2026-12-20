@@ -217,31 +217,59 @@ never written to artifacts or logs:
 
 ```powershell
 $env:RIOT_USER = "..."; $env:RIOT_PASS = "..."
+# Real sign-in on Windows: plain Chrome + OS-level input, stops at email gate
+.venv\Scripts\python.exe scripts\live\riot_solve.py --native --submit
+# Playwright engine (default): hCaptcha board capture/planning only
 .venv\Scripts\python.exe scripts\live\riot_solve.py            # capture-only plan (default)
 .venv\Scripts\python.exe scripts\live\riot_solve.py --submit   # ONLY with operator approval
 ```
 
-Options: `--headed`, `--timeout <s>` (challenge/login wait, default 20),
+Options: `--native` (plain-Chrome OS-input login path; Windows only),
+`--headed`, `--timeout <s>` (challenge/login wait, default 20),
 `--max-pages <n>` (canvas pages when submitting, default 3), `--out <dir>`,
-`--profile-dir <dir>` (default `%LOCALAPPDATA%\steamgen\riot-profile`) and
-`--fresh-profile` (ephemeral in-memory browser context).  The runner launches
-the installed system Chrome via Playwright (`ignore_default_args=
-["--enable-automation"]`, realistic Chrome UA).  By default it uses a
-*dedicated persistent profile* (never the user's
-brave/Chrome profile) so Riot's trusted-device cookies survive between runs;
-treat that profile like a credential and never commit it.  It starts at the
-real web SSO authorize URL (`auth.riotgames.com/authorize?...`) with a fresh
-PKCE `code_verifier`/S256 `code_challenge` and `state` per run (stored in
-memory only), lets Riot's server redirect to the correctly encoded
-`authenticate.riotgames.com/login?...` form, fills it, ticks “Stay signed
-in”, clicks `btn-signin-submit` once and waits for the `frame=challenge`
-iframe or for an invisible-pass login response.  Hand-building the
-`authenticate.riotgames.com` URL is avoided: extra `platform`/
-`security_profile` parameters made Riot answer with “Oops! Something went
-wrong” instead of the sign-in form, and the runner now refuses to type
-credentials into that page.
+`--profile-dir <dir>` (default `%LOCALAPPDATA%\steamgen\riot-profile` for
+Playwright and `%LOCALAPPDATA%\steamgen\riot-profile-native` for `--native`)
+and `--fresh-profile` (ephemeral in-memory browser context; Playwright engine
+only).  Both engines launch the installed system Chrome on a *dedicated
+persistent profile* (never the user's Brave/Chrome profile) so Riot's
+trusted-device cookies survive between runs; treat those profiles like
+credentials and never commit them.
 
-- **Capture-only (default):** classifies the board (`size_grid`,
+**Why `auth_failure` happened.** The supplied credentials are valid: a manual
+Brave login and a plain-Chrome login both reached Riot's emailed-code
+“Verification Required” screen with the same values.  When Chrome is driven
+through Playwright/CDP, hCaptcha presents a visible challenge and Riot's
+`PUT /api/v1/login` answers HTTP 200 `{"type":"auth","error":"auth_failure"}`
+even for correct credentials and a solved hCaptcha token.  Plain Chrome driven
+with OS-level keyboard/mouse input passes the invisible hCaptcha without a
+challenge and reaches the email gate.  Use the Playwright engine for board
+capture/research; use `--native --submit` for real sign-in.
+
+- **`--native --submit` (real login, Windows):** launches plain system Chrome
+  (no Playwright/CDP, no automation flags) at `https://account.riotgames.com/`
+  on the dedicated native profile, lets Riot redirect to its real sign-in
+  form, verifies the window is foreground before every input, fills
+  username/password with OS input, ticks “Stay signed in”, clicks Sign In
+  **exactly once** and waits for the `Verification Required` window title.
+  It stops there with exit code `8` and **leaves that Chrome window open** for
+  the operator to enter the emailed code; no MFA bypass, no automatic
+  Send/Resend, no retry.  Any failure (form not loaded, focus lost, timeout)
+  stops without re-clicking and closes the window.  `--native` without
+  `--submit` only opens the form and saves a redacted screenshot (no typing or
+  clicks).  `--fresh-profile` is rejected on this path.
+- **Playwright engine (default):** starts at the real web SSO authorize URL
+  (`auth.riotgames.com/authorize?...`) with a fresh PKCE
+  `code_verifier`/S256 `code_challenge` and `state` per run (stored in memory
+  only), lets Riot's server redirect to the correctly encoded
+  `authenticate.riotgames.com/login?...` form, fills it, ticks “Stay signed
+  in”, clicks `btn-signin-submit` once and waits for the `frame=challenge`
+  iframe or for an invisible-pass login response.  Hand-building the
+  `authenticate.riotgames.com` URL is avoided: extra `platform`/
+  `security_profile` parameters made Riot answer with “Oops! Something went
+  wrong” instead of the sign-in form, and the runner now refuses to type
+  credentials into that page.
+
+- **Capture-only (default, Playwright):** classifies the board (`size_grid`,
   `electricity`, `animal_scene`, `shape_drag` or `odd_row`), runs the
   matching solver and writes the plan.  It clicks no tiles, no canvas points
   and no Verify/Next/Skip.  An unsolved or unsupported board exits without
@@ -266,10 +294,11 @@ credentials into that page.
 
 Email verification: Riot may require a six-digit code emailed for a new or
 unverified device (`Remember this device for 30 days`).  Complete that step
-once interactively in the dedicated profile (e.g. a `--headed` run) so later
-runs can reuse the trusted device; the runner never attempts to bypass MFA or
-click Send/Resend automatically.  If the code screen appears, the run exits
-with code `8` and leaves the browser state for the operator.
+once interactively in the dedicated profile so later runs can reuse the
+trusted device; the runner never attempts to bypass MFA or click Send/Resend
+automatically.  With `--native --submit` the plain Chrome window is left open
+on the verification screen for the operator; with the Playwright engine the
+run exits with code `8` and leaves the browser state for the operator.
 
 Alternative without a browser/OTP: if Riot Client is installed **and signed
 in**, its loopback API exposes the current account's Riot ID.  This only works
@@ -288,6 +317,12 @@ account the operator wants before reporting the returned Riot ID.
 Artifacts per run in `artifacts/runs/riot_solve/<stamp>/`: `page.png`,
 `frame.png`, `board.json`, `analysis.json` (when solved), `plan.json`,
 `result.json`, `summary.json`; animal boards also save `canvas.png`.
+`--native` saves `summary.json`, empty `login_events.json` /
+`login_request.json` (no CDP request capture), redacted screenshots
+`native_ready.png`, `native_filled.png` and, at the gate,
+`native_verification.png` (or `native_after_login.png` on timeout).  The
+credential form band and Chrome password popup are redacted in every native
+snapshot; passwords are never written to artifacts.
 
 Exit codes: `0` plan ready / passed / login succeeded, `1` error or failed
 submit, `2` missing credentials, `3` unsupported family, `4` solver
@@ -300,15 +335,16 @@ Prototype banks (loaded lazily by the solvers): `artifacts/riot_prototypes/`
 (animal stickers, rebuilt by `scripts/research/riot_build_prototypes.py`) and
 `artifacts/riot_grid_prototypes/` (grid objects, rebuilt by
 `scripts/research/riot_build_grid_prototypes.py`).  Family details and replay
-scripts are in `docs/CHALLENGE_TYPES.md` §9.  Live status 2026-12-19: the
-operator's credentials were confirmed valid by a successful manual login in
-Brave, which reached Riot's emailed-code verification screen; earlier runner
-runs used a hardcoded native `riot-client` URL with static PKCE and got HTTP
-200 `{"type":"auth","error":"auth_failure"}` after solving the `size_grid`
-hCaptcha.  The runner now uses the web SSO flow with dynamic PKCE, a
-dedicated persistent profile, invisible-pass handling and explicit
-verification-required/exit-code reporting.  Capture-only live run detected
-`size_grid` with 9 tiles + reference and made **0 clicks**.
+scripts are in `docs/CHALLENGE_TYPES.md` §9.  Live status 2026-12-20: the
+operator's credentials are valid — a manual Brave login and a plain-Chrome
+OS-input login both reached Riot's emailed-code “Verification Required” screen
+in ~3 s with a single submission and no visible hCaptcha challenge.  The
+earlier Playwright/CDP path triggered a visible challenge and Riot answered
+HTTP 200 `{"type":"auth","error":"auth_failure"}` even for valid credentials
+and a solved token; the new `--native --submit` path uses plain Chrome plus OS
+input and stops at the email gate, leaving that window open for the operator.
+Capture-only live run detected `size_grid` with 9 tiles + reference and made
+**0 clicks**.
 
 ---
 

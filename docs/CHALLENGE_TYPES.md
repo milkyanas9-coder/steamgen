@@ -312,22 +312,29 @@ dumps the challenge DOM (`dom.html`, `dom.json`), iframe screenshot
 Recon captures live in `20261218_233832`, `233919`, `234004`, `234035`,
 `234149`, `234348`.
 
-**Runner.** `steamgen.riot` + `scripts/live/riot_solve.py` logs in with the
-system Chrome, classifies the board (`size_grid` / `identify_grid` /
+**Runner.** `steamgen.riot` + `scripts/live/riot_solve.py` uses the system
+Chrome, classifies the board (`size_grid` / `identify_grid` /
 `electricity` / `towers` / `animal_scene` / `shape_drag` / `odd_row`), runs the
 matching solver and is **capture-only by default**; `--submit` (explicit
 operator approval only, one challenge per run) clicks the plan and Verify,
 never Skip.  Runbook and exit codes: `docs/OPERATIONS.md` (“Riot sign-in”).
 
-**Live status (2026-12-20).** The dedicated persistent profile plus web-SSO
-PKCE flow reached the hCaptcha gate without the operator's personal browser.
-Live `--submit` runs solved the invisible hCaptcha, obtained a real
-`h-captcha-response` token and reached the sign-in `PUT /api/v1/login`
-(`after_login.png` captured).  Riot then returned
-`{"type":"auth","error":"auth_failure"}` and the page displayed its “Your
-username or password may be incorrect” message; no credentials/token/cookie
-were written to artifacts.  hCaptcha is no longer the blocker — the supplied
-username/password pair needs operator verification before another attempt.
+**Live status (2026-12-20).** The supplied credentials are valid: a manual
+Brave login and a plain-Chrome login driven by OS-level input both reached
+Riot's emailed-code “Verification Required” screen in ~3 s after a single
+submission, with no visible hCaptcha challenge.  The Playwright/CDP path
+(previously the only engine) passed the web-SSO PKCE flow and even solved a
+visible hCaptcha (`token=true`, `passed=true`), but Riot answered
+`PUT /api/v1/login` with HTTP 200 `{"type":"auth","error":"auth_failure"}`
+for the same valid credentials; CDP-controlled browsers tripped hCaptcha's
+automation risk signal.  The runner now has a `--native --submit` engine
+(`steamgen.riot.native_chrome`): plain system Chrome, dedicated persistent
+profile `%LOCALAPPDATA%\steamgen\riot-profile-native`, no CDP/automation
+flags, foreground-checked OS input, exactly one Sign In click, and it stops at
+the email gate with exit code `8`, leaving that window open for the operator
+to enter the emailed code.  The Playwright engine remains for hCaptcha board
+capture/research.  No credentials/tokens/cookies are written to artifacts
+(native snapshots redact the credential form and Chrome password popup).
 
 ### 9a. Canvas animal sticker scene 🟡
 
@@ -585,7 +592,8 @@ Live status: classification + page-1 solver validated on the saved capture;
 multi-page live submission of the electricity board not yet observed.  A live
 household-sticker board on 2026-12-20 was solved across both pages (one lamp
 click per page, token `true`, `passed=true`), reaching `/api/v1/login` where
-Riot answered `auth_failure`.
+the Playwright/CDP path received `auth_failure` even with valid credentials
+(see §9 live status: use `--native --submit` for real sign-in).
 
 ### 9e. Identify-grid (“Identify everything … in the example image”) 🟡
 
