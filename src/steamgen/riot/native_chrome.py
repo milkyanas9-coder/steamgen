@@ -1228,23 +1228,6 @@ class NativeChrome:
         if not (WINDOWS and self.hwnd):
             return False
         deadline = time.time() + max(0.0, timeout)
-        debug = os.environ.get("STEAMGEN_DEBUG") == "1"
-        if debug:
-            banner_controls = [
-                (ctype, name, rect)
-                for ctype, name, rect, _el in self._uia_controls()
-                if any(
-                    key in name
-                    for key in (
-                        "consent",
-                        "cookie",
-                        "privacy",
-                        "close",
-                        "manage preferences",
-                    )
-                )
-            ]
-            print(f"[debug] banner controls={banner_controls}", flush=True)
         while True:
             for _ct, name, rect, _el in self._uia_controls((UIA_BUTTON,)):
                 if "close this consent banner" in name or (
@@ -1270,29 +1253,31 @@ class NativeChrome:
         else:
             sx = (int(rect[0]) + int(rect[2])) // 2
             sy = (int(rect[1]) + int(rect[3])) // 2
-        if os.environ.get("STEAMGEN_DEBUG") == "1":
-            print(
-                f"[debug] click rect={tuple(rect)} screen=({sx},{sy}) "
-                f"background={self.background}",
-                flush=True,
-            )
         if self.background:
             target = self._render_target()
             if not target:
                 return False
             rleft, rtop, rw, rh = window_rect(target)
             cx, cy = sx - rleft, sy - rtop
-            if os.environ.get("STEAMGEN_DEBUG") == "1":
-                print(
-                    f"[debug] render=({rleft},{rtop},{rw},{rh}) "
-                    f"client=({cx},{cy})",
-                    flush=True,
-                )
             if not (0 <= cx < rw and 0 <= cy < rh):
                 return False
             ok = _post_click_message(target, cx, cy)
             return bool(ok and user32.IsWindow(self.hwnd))
         return click_checked(self.hwnd, sx, sy)
+
+    def has_homepage_signin(self) -> bool:
+        """True when the Riot homepage currently exposes a Sign In entry."""
+        if self._find_visible_control(
+            ("sign in", "signin", "log in"), (UIA_BUTTON, UIA_HYPERLINK)
+        ) is not None:
+            return True
+        return (
+            self._find_visible_control(
+                ("burgernav", "burgernavclose"),
+                (UIA_IMAGE, UIA_GROUP, UIA_BUTTON),
+            )
+            is not None
+        )
 
     def click_home_signin(self, *, timeout: float = 10.0) -> bool:
         """Open Riot's Sign In page, using the header link or mobile menu."""
@@ -1459,8 +1444,6 @@ class NativeChrome:
                 enabled = bool(element.CurrentIsEnabled)
             except Exception:  # noqa: BLE001
                 enabled = False
-            if os.environ.get("STEAMGEN_DEBUG") == "1":
-                print(f"[debug] submit_enabled={enabled}", flush=True)
             if enabled:
                 try:
                     pattern = element.GetCurrentPattern(
@@ -1473,9 +1456,7 @@ class NativeChrome:
                     return True
                 except Exception:  # noqa: BLE001
                     pass
-        dismissed = self.dismiss_consent_banner(timeout=min(1.0, timeout))
-        if os.environ.get("STEAMGEN_DEBUG") == "1":
-            print(f"[debug] dismissed_consent={dismissed}", flush=True)
+        self.dismiss_consent_banner(timeout=min(1.0, timeout))
         if self._find_safe_click_point(rect) is None:
             # The consent banner has no close control on some layouts and
             # covers the Sign In button at the bottom of small viewports.
@@ -1492,12 +1473,6 @@ class NativeChrome:
                 rect = updated[1]
                 if self._find_safe_click_point(rect) is not None:
                     break
-            if os.environ.get("STEAMGEN_DEBUG") == "1":
-                print(
-                    f"[debug] scrolled_submit_rect={tuple(rect)} "
-                    f"banner={self._consent_banner_rect()}",
-                    flush=True,
-                )
         return self._click_control_rect(rect, safe=True)
 
     def fill_text_field(self, label: str, text: str) -> bool | None:
@@ -1691,51 +1666,13 @@ class NativeChrome:
         started = time.time()
         deadline = started + max(0.0, timeout)
         next_uia = 0.0
-        debug = os.environ.get("STEAMGEN_DEBUG") == "1"
-        next_debug = 0.0
-        last_debug_title = None
         while True:
             raw_title = self.title()
-            if debug and raw_title != last_debug_title:
-                print(f"[debug] outcome title={raw_title!r}", flush=True)
-                last_debug_title = raw_title
             title = raw_title.lower()
             for prefix, needle in zip(items, needles):
                 if title.startswith(needle):
                     return prefix, None
             now = time.time()
-            if debug and now >= next_debug:
-                texts = self.page_texts()
-                lowered = " ".join(texts).lower()
-                hits = [
-                    word
-                    for word in (
-                        "captcha",
-                        "human",
-                        "verify",
-                        "challenge",
-                        "skip",
-                        "accept",
-                        "reject",
-                        "incorrect",
-                        "error",
-                        "try again",
-                        "too many",
-                        "locked",
-                        "suspended",
-                    )
-                    if word in lowered
-                ]
-                try:
-                    enabled = self.submit_button_enabled()
-                except Exception:  # noqa: BLE001
-                    enabled = "err"
-                print(
-                    f"[debug] wait t={now - started:.2f}s enabled={enabled} "
-                    f"texts={len(texts)} hits={hits}",
-                    flush=True,
-                )
-                next_debug = now + 0.5
             if now >= next_uia:
                 if self.has_bad_credentials_error():
                     return None, LOGIN_ERROR_BAD_CREDENTIALS

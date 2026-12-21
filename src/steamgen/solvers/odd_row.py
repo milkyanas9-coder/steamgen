@@ -139,8 +139,12 @@ def _detect_grid(image: np.ndarray) -> tuple[np.ndarray | None, str]:
         raw = _hough_lines(image)
     except cv2.error as exc:  # pragma: no cover - defensive
         return None, f"line detection error: {exc}"
-    vertical = [(s, c - s * (height / 2.0)) for c, s, _ in raw["V"]][:5]
-    horizontal = [(s, c - s * (width / 2.0)) for c, s, _ in raw["H"]][:5]
+    # Keep the five longest clusters; clustering merges later segments into
+    # earlier clusters, so list order is not reliably length order.
+    v_longest = sorted(raw["V"], key=lambda item: -item[2])[:5]
+    h_longest = sorted(raw["H"], key=lambda item: -item[2])[:5]
+    vertical = [(s, c - s * (height / 2.0)) for c, s, _ in v_longest]
+    horizontal = [(s, c - s * (width / 2.0)) for c, s, _ in h_longest]
     if len(vertical) != 5 or len(horizontal) != 5:
         return None, f"grid lines not found (vertical={len(vertical)}, horizontal={len(horizontal)})"
 

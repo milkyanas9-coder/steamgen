@@ -115,6 +115,7 @@ from steamgen.riot.native_chrome import (
     VERIFICATION_TITLE,
     NativeChrome,
     available as native_available,
+    profile_has_auth_session,
 )
 from steamgen.riot.solvers import DEFAULT_ANALYZERS, SolverUnavailable
 
@@ -2128,6 +2129,10 @@ def run_native_session(
             )
             print(summary["error"], flush=True)
             return EXIT_ERROR
+        try:
+            stored_session = bool(profile_has_auth_session(profile_dir))
+        except Exception:  # noqa: BLE001
+            stored_session = False
         chrome = NativeChrome.launch(
             profile_dir,
             NATIVE_HOME_URL,
@@ -2137,15 +2142,6 @@ def run_native_session(
             background=background,
         )
         if not chrome.wait_for_title(RIOT_HOME_TITLE, timeout=form_timeout):
-            if os.environ.get("STEAMGEN_DEBUG") == "1":
-                try:
-                    print(
-                        f"[debug] home_timeout title={chrome.title()!r} "
-                        f"texts={chrome.page_texts()[:8]!r}",
-                        flush=True,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    print(f"[debug] home_timeout debug failed: {exc}", flush=True)
             _native_snapshot(chrome, "native_loaded.png", redact)
             summary.update(
                 {
@@ -2170,11 +2166,19 @@ def run_native_session(
             )
             print(summary["error"], flush=True)
             return EXIT_ERROR
-        if args.submit and chrome.has_auth_session():
-            # The dedicated profile already holds an unexpired Riot session.
-            # If the header still shows SIGN IN the stored session is stale,
-            # so fall through to a normal single-submit login.
-            if not chrome.wait_for_signin_button(timeout=min(4.0, form_timeout)):
+        if args.submit and (stored_session or chrome.has_auth_session()):
+            # The dedicated profile already holds an unexpired Riot session,
+            # read before Chrome took its cookie database lock.  If the header
+            # still shows SIGN IN after the page settles, the stored session
+            # is stale, so fall through to a normal single-submit login.
+            if stored_session:
+                time.sleep(0.75)
+                signin_present = chrome.has_homepage_signin()
+            else:
+                signin_present = chrome.wait_for_signin_button(
+                    timeout=min(4.0, form_timeout)
+                )
+            if not signin_present:
                 time.sleep(0.05)
                 _native_snapshot(chrome, "native_logged_in.png", redact)
                 summary["login"] = {
@@ -2316,12 +2320,6 @@ def run_native_session(
                     enabled = checker()
                 except Exception:  # noqa: BLE001
                     enabled = None
-            if os.environ.get("STEAMGEN_DEBUG") == "1":
-                print(
-                    f"[debug] form_ready enabled={enabled} "
-                    f"title={chrome.title()!r}",
-                    flush=True,
-                )
             if enabled is not False:
                 break
             if time.time() >= fill_deadline:

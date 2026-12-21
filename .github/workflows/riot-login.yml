@@ -82,8 +82,6 @@ jobs:
 
       - name: Run RiotLogin.cmd with timing
         shell: pwsh
-        env:
-          STEAMGEN_DEBUG: "1"
         run: |
           if ("${{ inputs.chrome_mode }}" -eq "system") {
             $env:STEAMGEN_CHROME_PATH = "C:\Program Files\Google\Chrome\Application\chrome.exe"

@@ -2725,6 +2725,10 @@ class FakeNativeChrome:
         self.events.append(("wait_signin_button",))
         return self._plan().get("signin_button", True)
 
+    def has_homepage_signin(self):
+        self.events.append(("has_homepage_signin",))
+        return self._plan().get("signin_button", True)
+
     def focus(self):
         self.events.append(("focus",))
         return self._plan().get("focus", True)
@@ -3239,6 +3243,59 @@ def test_native_existing_profile_session_skips_login_without_typing(
     assert json.loads((out / "summary.json").read_text(encoding="utf-8"))[
         "login"
     ]["already_logged_in"] is True
+
+
+def test_native_stored_profile_session_is_detected_before_chrome_locks_cookies(
+    tmp_path, monkeypatch
+):
+    from steamgen.riot.native_chrome import RIOT_HOME_TITLE
+
+    import steamgen.riot.runner as rr
+
+    monkeypatch.setattr(rr, "profile_has_auth_session", lambda _profile: True)
+    _rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {
+            "titles": {RIOT_HOME_TITLE: True},
+            "existing_session": False,
+            "signin_button": False,
+        },
+        ("--submit", "--timeout", "1"),
+    )
+    assert code == EXIT_OK
+    assert chrome.typed == []
+    assert chrome.clicks == []
+    assert chrome.closed is True
+    assert [e[1] for e in chrome.events if e[0] == "snapshot"] == [
+        "native_logged_in.png"
+    ]
+    assert summary["login"]["already_logged_in"] is True
+    assert summary["error"] is None
+
+
+def test_native_stale_stored_session_with_signin_button_logs_in(tmp_path, monkeypatch):
+    from steamgen.riot.native_chrome import COORD_SIGNIN, RIOT_HOME_TITLE
+
+    import steamgen.riot.runner as rr
+
+    monkeypatch.setattr(rr, "profile_has_auth_session", lambda _profile: True)
+    _rr, code, summary, _out, _profile, chrome = _run_native(
+        tmp_path,
+        monkeypatch,
+        {
+            "titles": {RIOT_HOME_TITLE: True, "Sign in": True},
+            "existing_session": False,
+            "signin_button": True,
+            "outcome": RIOT_HOME_TITLE,
+        },
+        ("--submit", "--timeout", "1"),
+    )
+    assert code == EXIT_OK
+    assert chrome.typed == ["dummy-user", "dummy-pass-123"]
+    assert chrome.clicks[0] == COORD_SIGNIN
+    assert summary["login"]["posted"] is True
+    assert "already_logged_in" not in summary["login"]
 
 
 def test_native_homepage_without_stored_session_is_not_success(tmp_path, monkeypatch):
