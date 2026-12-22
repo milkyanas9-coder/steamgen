@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -77,13 +78,38 @@ IFRAME_JS = """(() => {
 })()"""
 
 
+BROWSER_PATHS = [
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+]
+
+
 def main() -> int:
     argv = [a for a in sys.argv[1:] if not a.startswith("--")]
     seconds = int(argv[0]) if argv else 80
     click_mode = "--click" in sys.argv[1:]
-    browser = find_edge()
+    for p in BROWSER_PATHS:
+        print("installed:", p, Path(p).exists(), flush=True)
+    choice = ""
+    for a in sys.argv[1:]:
+        if a.startswith("--browser="):
+            choice = a.split("=", 1)[1].lower()
+    browser = None
+    if choice:
+        for p in BROWSER_PATHS:
+            if choice in p.lower() and Path(p).exists():
+                browser = p
+                break
+        if not browser:
+            print("requested browser not found:", choice, flush=True)
+            return 2
+    else:
+        browser = find_edge()
     port = free_port()
-    profile = Path.home() / "smailpro-probe-profile"
+    profile = Path(tempfile.mkdtemp(prefix="smailpro-probe-"))
     flags = [
         f"--remote-debugging-port={port}",
         f"--user-data-dir={profile}",
@@ -198,8 +224,10 @@ def main() -> int:
                     print("EVT", method, json.dumps(params, ensure_ascii=False)[:600], flush=True)
                 elif method == "Network.responseReceived":
                     resp = params.get("response", {})
-                    if int(resp.get("status", 0) or 0) >= 400:
-                        print("HTTP", resp.get("status"), (resp.get("url") or "")[:220], flush=True)
+                    status = int(resp.get("status", 0) or 0)
+                    url = (resp.get("url") or "")
+                    if status >= 400 or "challenges.cloudflare.com" in url:
+                        print("HTTP", status, url[:220], flush=True)
         try:
             shot = bs.send("Page.captureScreenshot", {"format": "png"}, session_id=sid, timeout=15)
             (ROOT / "smailpro_probe.png").write_bytes(base64.b64decode(shot["data"]))
