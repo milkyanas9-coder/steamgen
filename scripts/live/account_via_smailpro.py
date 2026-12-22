@@ -454,7 +454,12 @@ def main(argv: list[str] | None = None) -> int:
         except SmailProWebError as exc:
             print(f"smailpro web poll failed: {exc}", file=sys.stderr)
             return 6
-        print(f"mail seen={json.dumps(seen, ensure_ascii=False)[:400]}", flush=True)
+        safe_seen = [
+            {**row, "link": bool(row.get("link"))}
+            for row in seen
+            if isinstance(row, dict)
+        ]
+        print(f"mail seen={json.dumps(safe_seen, ensure_ascii=False)[:400]}", flush=True)
         if not link:
             print(f"no Steam verification mail within {args.timeout:.0f}s", flush=True)
             return 7

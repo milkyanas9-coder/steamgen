@@ -346,7 +346,12 @@ def complete_signup_http(
     except requests.RequestException as exc:
         log(f"http verification failed: {type(exc).__name__}: {exc}")
         return 8
-    log(f"http verification: status={vr.status_code} url={vr.url}")
+    try:
+        _u = urllib.parse.urlsplit(vr.url)
+        _safe_url = f"{_u.scheme}://{_u.netloc}{_u.path}"
+    except Exception:  # noqa: BLE001
+        _safe_url = "<redacted>"
+    log(f"http verification: status={vr.status_code} url={_safe_url}")
     if vr.status_code >= 400:
         log("verification page rejected the link")
         return 8

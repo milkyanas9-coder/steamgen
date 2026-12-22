@@ -72,22 +72,77 @@ def parse_addresses(text: str) -> list[str]:
 
 
 def steam_link_from_html(html: str) -> str | None:
-    """Return the Steam verification URL found in a mail body."""
+    """Return the Steam verification URL found in a mail body.
+
+    Mail bodies arrive in several shapes depending on the upstream provider:
+    plain HTML, HTML-escaped or JSON-escaped text, quoted-printable soft-wrapped
+    lines, or a tracking URL with the real link inside a URL-encoded query
+    parameter.  Try all of those before giving up.
+    """
     if not html:
         return None
-    link = sp.steam_verification_link({"body": html})
-    if link:
-        return link
-    # fall back to any absolute link with a known hint even if the HTML is
-    # double-encoded or wrapped in a redirect query.
     from html import unescape
+    from urllib.parse import unquote
 
-    raw = unescape(unescape(html))
-    links = [l.rstrip(".,);]'\"") for l in sp.extract_links({"body": raw})]
-    for hint in _STEAM_HINTS:
-        for candidate in links:
-            if hint in candidate and "steampowered.com" in candidate:
-                return candidate
+    variants: list[str] = [html]
+    jsonish = (
+        html.replace("\\/", "/")
+        .replace('\\"', '"')
+        .replace("\\u0026", "&")
+        .replace("\\u002F", "/")
+        .replace("\\u003d", "=")
+        .replace("\\u003D", "=")
+    )
+    variants.append(jsonish)
+    variants.append(re.sub(r"=\r?\n", "", html))
+    variants.append(unescape(html))
+    variants.append(unescape(unescape(html)))
+    variants.append(unescape(unescape(jsonish)))
+    variants.append(unquote(variants[-1]))
+    # A body that is itself base64 (or a MIME part) is cheap to check.
+    compact = re.sub(r"\s+", "", html)
+    if len(compact) >= 40 and re.fullmatch(r"[A-Za-z0-9+/]+=*", compact):
+        try:
+            import base64
+
+            decoded = base64.b64decode(compact, validate=False).decode(
+                "utf-8", "replace"
+            )
+            if decoded:
+                variants.append(decoded)
+        except Exception:  # noqa: BLE001 - best-effort decoding only
+            pass
+
+    direct_re = re.compile(
+        r"https?://(?:[A-Za-z0-9-]+\.)*(?:steampowered\.com|steamcommunity\.com)"
+        r"/[^\s\"'<>]+",
+        re.I,
+    )
+    for text in variants:
+        direct = [
+            unescape(unescape(m)).rstrip(".,);]'\"\\")
+            for m in direct_re.findall(text)
+        ]
+        for hint in _STEAM_HINTS:
+            for candidate in direct:
+                if hint in candidate:
+                    return candidate
+        if direct:
+            return direct[0]
+    for text in variants:
+        link = sp.steam_verification_link({"body": text})
+        if link:
+            return link
+    # Fall back to any absolute link with a known hint even if the HTML is
+    # double-encoded or wrapped in a redirect query.
+    for text in variants:
+        links = [
+            l.rstrip(".,);]'\"") for l in sp.extract_links({"body": text})
+        ]
+        for hint in _STEAM_HINTS:
+            for candidate in links:
+                if hint in candidate and "steampowered.com" in candidate:
+                    return candidate
     return None
 
 
@@ -402,9 +457,9 @@ _JS_OPEN_MESSAGE = """(() => {
   }
 })()"""
 
-_JS_FETCH_MESSAGE = """(async () => {
+_JS_START_MSG_CAPTCHA = """(() => {
+  window.__smMsg = {pending: true, token: '', error: ''};
   try {
-    const email = %s, mid = %s, key = %s;
     let inbox = null;
     for (const el of document.querySelectorAll('[x-data]')) {
       try {
@@ -414,10 +469,27 @@ _JS_FETCH_MESSAGE = """(async () => {
         }
       } catch (e) {}
     }
-    if (!inbox) return JSON.stringify({error: 'no Alpine inbox component'});
-    let token = '';
-    try { token = await inbox.captcha('message'); }
-    catch (e) { return JSON.stringify({error: 'captcha: ' + String(e && e.message || e)}); }
+    if (!inbox) {
+      window.__smMsg = {pending: false, token: '', error: 'no Alpine inbox component'};
+      return JSON.stringify(window.__smMsg);
+    }
+    Promise.resolve(inbox.captcha('message')).then(t => {
+      window.__smMsg = {pending: false, token: t || '', error: t ? '' : 'empty captcha token'};
+    }).catch(e => {
+      window.__smMsg = {pending: false, token: '', error: 'captcha: ' + String(e && e.message || e)};
+    });
+    return JSON.stringify({pending: true});
+  } catch (e) {
+    window.__smMsg = {pending: false, token: '', error: String(e && e.message || e)};
+    return JSON.stringify(window.__smMsg);
+  }
+})()"""
+
+_JS_MSG_CAPTCHA_STATE = "JSON.stringify(window.__smMsg || {pending: false, token: '', error: 'not started'})"
+
+_JS_FETCH_MESSAGE = """(async () => {
+  try {
+    const email = %s, mid = %s, key = %s, token = %s;
     const u = '/app/message?email=' + encodeURIComponent(email)
       + '&mid=' + encodeURIComponent(mid) + '&key=' + encodeURIComponent(key);
     const r = await fetch(u, {headers: {'Content-Type': 'application/json', 'x-captcha': token}});
@@ -433,7 +505,13 @@ _JS_FETCH_MESSAGE = """(async () => {
     let data = null;
     try { data = JSON.parse(t2); } catch (e) {}
     if (!r2.ok || !data) return JSON.stringify({error: 'message fetch HTTP ' + r2.status, text: t2.slice(0, 200)});
-    return JSON.stringify({body: data.body || '', keys: Object.keys(data)});
+    const candidates = [];
+    for (const k of ['body', 'html', 'text', 'content']) {
+      const v = data[k];
+      if (typeof v === 'string' && v.length) candidates.push(v);
+    }
+    candidates.sort((a, b) => b.length - a.length);
+    return JSON.stringify({body: candidates[0] || '', keys: Object.keys(data)});
   } catch (e) {
     return JSON.stringify({error: String(e && e.message || e)});
   }
@@ -962,25 +1040,100 @@ class SmailProWebInbox:
         """Public wrapper used by the Account Center code fetcher."""
         return self._read_message_body(mid)
 
+    def _message_captcha_token(self, timeout: float = 60.0) -> str | None:
+        """Start the page's message Turnstile and click it if it is interactive.
+
+        A fresh profile on a clean residential IP solves the token invisibly,
+        but on flagged/proxy exits the widget shows a checkbox.  Start the
+        page's ``captcha('message')`` promise without blocking the CDP call,
+        then poll its state while dispatching CDP-only clicks on any visible
+        Cloudflare widget (same approach as ``wait_for_address``).
+        """
+        if self.cdp is None:
+            return None
+        try:
+            raw = self._eval(_JS_START_MSG_CAPTCHA, timeout=15.0)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"smailpro: start message captcha failed: {exc}")
+            return None
+        try:
+            state = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        except ValueError:
+            state = {}
+        if state.get("token"):
+            return str(state["token"])
+        if state.get("error"):
+            self.log(f"smailpro: message captcha error: {str(state['error'])[:160]}")
+            return None
+        deadline = time.monotonic() + max(0.5, timeout)
+        started = time.monotonic()
+        last_click = 0.0
+        clicks = 0
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            try:
+                raw = self._eval(_JS_MSG_CAPTCHA_STATE, timeout=10.0)
+                state = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            except Exception:  # noqa: BLE001 - transient CDP hiccup; keep polling
+                state = {}
+            if isinstance(state, dict):
+                if state.get("token"):
+                    return str(state["token"])
+                if state.get("error"):
+                    self.log(
+                        f"smailpro: message captcha error: {str(state['error'])[:160]}"
+                    )
+                    return None
+            now = time.monotonic()
+            if (
+                clicks < 6
+                and now - started >= 1.5
+                and (clicks == 0 or now - last_click >= 3.0)
+            ):
+                last_click = now
+                try:
+                    if self._click_turnstile_checkbox():
+                        clicks += 1
+                        self.log("smailpro: clicked Turnstile checkbox for message")
+                except Exception:  # noqa: BLE001 - best effort; keep polling
+                    pass
+        self.log(f"smailpro: message captcha timed out after {timeout:.0f}s")
+        return None
+
     def _read_message_body(self, mid: str) -> str:
         # Primary path: /app/message (with the site's own Turnstile
         # "smailpro_message" token) -> Sonjj message endpoint -> HTML body.
-        raw = self._eval(
-            _JS_FETCH_MESSAGE % (
-                json.dumps(self.email or ""),
-                json.dumps(str(mid)),
-                json.dumps(self.key or ""),
-            ),
-            timeout=60.0,
-        )
-        try:
-            fetched = json.loads(raw) if isinstance(raw, str) else raw
-        except ValueError:
-            fetched = {"error": str(raw)[:120]}
-        if isinstance(fetched, dict) and not fetched.get("error"):
-            body = fetched.get("body")
-            if isinstance(body, str) and body:
-                return body
+        token = self._message_captcha_token()
+        if token:
+            raw = self._eval(
+                _JS_FETCH_MESSAGE % (
+                    json.dumps(self.email or ""),
+                    json.dumps(str(mid)),
+                    json.dumps(self.key or ""),
+                    json.dumps(token),
+                ),
+                timeout=60.0,
+            )
+            try:
+                fetched = json.loads(raw) if isinstance(raw, str) else raw
+            except ValueError:
+                fetched = {"error": str(raw)[:120]}
+            if isinstance(fetched, dict) and not fetched.get("error"):
+                body = fetched.get("body")
+                if isinstance(body, str) and body:
+                    self.log(
+                        f"smailpro: message {mid} body fetched ({len(body)} chars)"
+                    )
+                    return body
+                self.log(
+                    f"smailpro: message {mid} body empty "
+                    f"(keys={fetched.get('keys')})"
+                )
+            else:
+                err = (fetched or {}).get("error") if isinstance(fetched, dict) else fetched
+                self.log(f"smailpro: message {mid} fetch failed: {str(err)[:160]}")
+        else:
+            self.log(f"smailpro: message {mid} captcha unavailable; trying modal")
         # Fallback: open the message in the site's modal (older page builds).
         opened = self._eval(_JS_OPEN_MESSAGE % json.dumps(str(mid)))
         try:
@@ -989,7 +1142,7 @@ class SmailProWebInbox:
             opened_data = {"error": str(opened)[:120]}
         if isinstance(opened_data, dict) and opened_data.get("error"):
             raise SmailProWebError(f"open message {mid}: {opened_data['error']}")
-        deadline = time.monotonic() + 40.0
+        deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             raw = self._eval(_JS_READ_MESSAGE)
             try:
@@ -998,6 +1151,9 @@ class SmailProWebInbox:
                 data = {}
             body = str((data or {}).get("body") or "")
             if body:
+                self.log(
+                    f"smailpro: message {mid} body fetched via modal ({len(body)} chars)"
+                )
                 return body
             time.sleep(0.6)
         return ""
@@ -1014,7 +1170,9 @@ class SmailProWebInbox:
         """Poll the page inbox; return ``(steam_link_or_None, seen)``."""
         deadline = clock() + max(0.0, timeout)
         seen: list[dict] = []
+        seen_by_mid: dict[str, dict] = {}
         looked: set[str] = set()
+        attempts: dict[str, int] = {}
         while True:
             try:
                 snap = (
@@ -1039,24 +1197,45 @@ class SmailProWebInbox:
                 mid = str(msg.get("mid") or msg.get("id") or "")
                 if not mid or mid in looked:
                     continue
+                sender = str(msg.get("textFrom") or msg.get("from") or "")
+                subject = str(msg.get("textSubject") or msg.get("subject") or "")
                 link = steam_link_from_html(str(msg.get("body") or ""))
+                body_len = len(str(msg.get("body") or ""))
                 if not link:
                     try:
                         body = self._read_message_body(mid)
                     except Exception as exc:  # noqa: BLE001 - retry this message next poll
                         self.log(f"smailpro: read message failed: {exc}")
                         continue
+                    body_len = len(body or "")
                     link = steam_link_from_html(body)
-                looked.add(mid)
-                seen.append(
-                    {
-                        "mid": mid,
-                        "from": msg.get("textFrom") or msg.get("from"),
-                        "subject": msg.get("textSubject") or msg.get("subject"),
-                        "date": msg.get("textDate") or msg.get("date"),
-                        "link": link,
-                    }
-                )
+                attempts[mid] = attempts.get(mid, 0) + 1
+                steam_mail = "steam" in f"{sender} {subject}".lower()
+                if link:
+                    looked.add(mid)
+                elif steam_mail:
+                    # Keep retrying Steam mail: the body fetch can fail
+                    # transiently (interactive Turnstile, modal not loaded)
+                    # and marking it looked would burn the whole wait window.
+                    if attempts[mid] <= 3 or attempts[mid] % 5 == 0:
+                        self.log(
+                            f"smailpro: Steam mail {mid} has no link yet "
+                            f"(attempt {attempts[mid]}, body={body_len} chars); retrying"
+                        )
+                else:
+                    looked.add(mid)
+                entry = {
+                    "mid": mid,
+                    "from": sender or None,
+                    "subject": subject or None,
+                    "date": msg.get("textDate") or msg.get("date"),
+                    "link": link,
+                }
+                if mid in seen_by_mid:
+                    seen_by_mid[mid].update(entry)
+                else:
+                    seen_by_mid[mid] = entry
+                    seen.append(entry)
                 if link:
                     return link, seen
             if clock() >= deadline:

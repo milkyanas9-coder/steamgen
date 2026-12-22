@@ -322,6 +322,88 @@ def test_wait_for_steam_link_retries_message_after_read_failure() -> None:
     assert len(seen) == 1
 
 
+def test_steam_link_from_html_handles_escaped_and_redirected_bodies() -> None:
+    escaped = (
+        '{"body":"<a href=\\"https:\\/\\/store.steampowered.com\\/account\\/'
+        'newaccountverification?stoken=abc\\u0026creationid=5\\">v</a>"}'
+    )
+    assert steam_link_from_html(escaped) == (
+        "https://store.steampowered.com/account/newaccountverification"
+        "?stoken=abc&creationid=5"
+    )
+    wrapped = (
+        "https://click.example.com/r?url=https%3A%2F%2Fstore.steampowered.com"
+        "%2Faccount%2Fnewaccountverification%3Fstoken%3Dz%26creationid%3D9"
+    )
+    assert steam_link_from_html(wrapped) == (
+        "https://store.steampowered.com/account/newaccountverification"
+        "?stoken=z&creationid=9"
+    )
+
+
+def test_wait_for_steam_link_retries_steam_message_without_link() -> None:
+    class RetrySteamInbox(SmailProWebInbox):
+        def __init__(self) -> None:
+            super().__init__(log=lambda _m: None)
+            self.reads = 0
+
+        def inbox_snapshot(self) -> dict:
+            return {
+                "address": "a@gmail.com",
+                "messages": [
+                    {
+                        "mid": "m1",
+                        "textFrom": "Steam ",
+                        "textSubject": "New Steam Account Email Verification",
+                    }
+                ],
+            }
+
+        def _read_message_body(self, mid: str) -> str:
+            self.reads += 1
+            if self.reads == 1:
+                return "<p>message body not ready</p>"
+            return (
+                '<a href="https://store.steampowered.com/account/'
+                'newaccountverification?stoken=t&creationid=11">v</a>'
+            )
+
+    now = {"t": 0.0}
+
+    def sleep(seconds: float) -> None:
+        now["t"] += seconds
+
+    inbox = RetrySteamInbox()
+    link, seen = inbox.wait_for_steam_link(
+        timeout=30, poll=5, sleep=sleep, clock=lambda: now["t"]
+    )
+    assert link and "creationid=11" in link
+    assert inbox.reads == 2
+    assert len(seen) == 1 and seen[0]["mid"] == "m1"
+
+
+def test_message_captcha_clicks_interactive_widget(monkeypatch) -> None:
+    logs: list[str] = []
+    inbox = SmailProWebInbox(log=logs.append)
+    inbox.cdp = object()  # type: ignore[assignment]
+    states = [
+        json.dumps({"pending": True}),
+        json.dumps({"pending": True}),
+        json.dumps({"token": "tok-123"}),
+    ]
+    clicks: list[int] = []
+    inbox._eval = lambda expr, timeout=40.0: states.pop(0)  # type: ignore[method-assign]
+    inbox._click_turnstile_checkbox = (  # type: ignore[method-assign]
+        lambda: clicks.append(1) or True
+    )
+    ticks = iter([0.0, 0.0, 0.5, 1.5, 1.6])
+    monkeypatch.setattr(spw.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(spw.time, "monotonic", lambda: next(ticks, 9.0))
+    assert inbox._message_captcha_token(timeout=5.0) == "tok-123"
+    assert clicks == [1]
+    assert any("clicked Turnstile checkbox for message" in m for m in logs)
+
+
 def test_ledger_persists_and_dedupes_by_email(monkeypatch, tmp_path) -> None:
     ledger = tmp_path / "mailboxes.json"
     monkeypatch.setattr(spw, "LEDGER", ledger)
