@@ -87,3 +87,24 @@ def test_count_prompt_helpers() -> None:
     assert jf.supported_prompt("Complete the picture by dragging the piece")
     assert jf.supported_prompt("Find all the items powered by electricity")
     assert not jf.supported_prompt("Select all images with musical instruments")
+
+
+def test_odd_prompt_helpers() -> None:
+    rows = (
+        "Click the object that is different from its row",
+        "Click the object that breaks the row pattern",
+    )
+    cols = (
+        "Click the object that is different from its column",
+        "Click the object that does not fit the column pattern",
+    )
+    for row in rows:
+        assert jf.looks_like_odd(row)
+        assert jf.supported_prompt(row)
+        assert jf.classify_family(row) == "odd-row"
+    for col in cols:
+        assert jf.looks_like_odd(col)
+        assert jf.supported_prompt(col)
+        assert jf.classify_family(col) == "odd-column"
+    # Unknown drag families stay unsupported until a real solver exists.
+    assert not jf.supported_prompt("Drag the letter to the place where it fits")

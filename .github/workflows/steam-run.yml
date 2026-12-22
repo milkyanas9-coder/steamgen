@@ -112,9 +112,10 @@ jobs:
         with:
           name: challenge-debug-${{ github.run_id }}
           path: |
-            artifacts/runs/steam_client_probe/unsupported_debug/*.png
+            artifacts/runs/steam_client_probe/unsupported_debug/**
             artifacts/runs/steam_client_probe/unsupported_challenge.png
             artifacts/runs/steam_client_probe/point_no_prompt.png
             artifacts/runs/steam_client_probe/jigsaw/*.png
+            artifacts/runs/steam_client_probe/letter_drag/**
           if-no-files-found: ignore
           retention-days: 1

@@ -152,6 +152,32 @@ def test_synthetic_odd_row_picks_the_odd_object():
     assert out["detail"].get("selected") == [3, 4]
 
 
+PROMPT_COL = "Click the object that is different from its column"
+
+
+def test_synthetic_odd_column_picks_the_odd_object():
+    image = synthetic_board(odd_row=2, odd_col=3)
+    out = analyze_odd_row(image, PROMPT_COL)
+    assert out["ambiguous"] is False, out.get("reason")
+    assert out["detail"].get("orientation") == "column"
+    assert len(out["points"]) == 1, out
+    point = out["points"][0]
+    assert nearest_cell(point, out["detail"].get("grid_points")) == (2, 3)
+    assert out["detail"].get("selected") == [3, 4]
+
+
+def test_transpose_sim_swaps_rows_and_columns():
+    from steamgen.solvers.odd_row import _transpose_sim
+
+    sim = np.arange(256, dtype=np.float64).reshape(16, 16)
+    transposed = _transpose_sim(sim)
+    for r1 in range(4):
+        for c1 in range(4):
+            for r2 in range(4):
+                for c2 in range(4):
+                    assert transposed[c1 * 4 + r1, c2 * 4 + r2] == sim[r1 * 4 + c1, r2 * 4 + c2]
+
+
 def test_synthetic_odd_row_writes_debug_overlay(tmp_path):
     image = synthetic_board()
     debug_path = tmp_path / "odd_row_debug.png"

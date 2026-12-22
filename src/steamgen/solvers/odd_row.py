@@ -39,7 +39,25 @@ from typing import Any
 import cv2
 import numpy as np
 
-PROMPT_RE = re.compile(r"\bdifferent\b[^.]{0,60}\brow\b", re.IGNORECASE)
+PROMPT_RE = re.compile(
+    r"\bdifferent\b[^.]{0,60}\b(row|column)\b"
+    r"|\b(?:break(?:s|ing)?|fit(?:s|ting)?|does\s+not\s+fit|doesn't\s+fit)\b"
+    r"[^.]{0,40}\b(row|column)\b",
+    re.IGNORECASE,
+)
+
+
+def prompt_axis(prompt: str) -> str | None:
+    """Return ``"row"`` or ``"column"`` for an odd-one-out prompt."""
+    if not isinstance(prompt, str):
+        return None
+    match = PROMPT_RE.search(prompt)
+    if not match:
+        return None
+    for group in match.groups():
+        if group:
+            return group.lower()
+    return None
 
 GRID = 4
 BOARD = 800
@@ -326,6 +344,12 @@ def _similarity_matrix(
 # ---------------------------------------------------------------------------
 
 
+def _transpose_sim(sim: np.ndarray) -> np.ndarray:
+    """Swap grid rows and columns in a flattened similarity matrix."""
+    grid = sim.reshape(GRID, GRID, GRID, GRID)
+    return grid.transpose(1, 0, 3, 2).reshape(GRID * GRID, GRID * GRID)
+
+
 def _score_board(sim: np.ndarray) -> dict[str, Any]:
     n = GRID * GRID
     baseline = np.ones((GRID, GRID), dtype=np.float64)
@@ -501,6 +525,7 @@ def _draw_debug(
     selected: tuple[int, int] | None,
     click: tuple[float, float] | None,
     scores: dict[str, Any] | None,
+    axis: str = "row",
 ) -> str | None:
     try:
         vis = image.copy()
@@ -522,7 +547,7 @@ def _draw_debug(
             cx, cy = int(round(click[0])), int(round(click[1]))
             cv2.drawMarker(vis, (cx, cy), (0, 255, 255), cv2.MARKER_CROSS, 22, 2, cv2.LINE_AA)
             cv2.circle(vis, (cx, cy), 12, (0, 0, 255), 2, cv2.LINE_AA)
-        lines = ["odd_row"]
+        lines = ["odd_column" if axis == "column" else "odd_row"]
         if selected is not None:
             lines.append(f"selected R{selected[0] + 1}C{selected[1] + 1}")
         if scores:
@@ -547,14 +572,15 @@ def analyze_odd_row(
     prompt: str,
     debug_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Find the single odd object on an odd-row board.
+    """Find the single odd object on an odd-row/odd-column board.
 
     Returns ``{"points", "rows", "scores", "detail", "ambiguous", "reason"}``.
     ``points`` holds exactly one ``[x, y]`` canvas click target on success, or
     is empty when the solver fails closed (``ambiguous=True``).
     """
-    if not isinstance(prompt, str) or not PROMPT_RE.search(prompt):
-        return _fail_closed("prompt is not an odd-row prompt")
+    axis = prompt_axis(prompt)
+    if axis is None:
+        return _fail_closed("prompt is not an odd-row/column prompt")
 
     if image_bgr is None or not isinstance(image_bgr, np.ndarray):
         return _fail_closed("image missing")
@@ -588,17 +614,28 @@ def analyze_odd_row(
         sim = _similarity_matrix(feats)
         if not np.all(np.isfinite(sim)):
             return _fail_closed("similarity matrix contains non-finite values")
-        scored = _score_board(sim)
+        if axis == "column":
+            scored = _score_board(_transpose_sim(sim))
+        else:
+            scored = _score_board(sim)
     except Exception as exc:  # noqa: BLE001 - solver contract is fail closed
         return _fail_closed(f"solver error: {exc!r}")
 
+    def from_board(rc: tuple[int, int]) -> tuple[int, int]:
+        r, c = rc
+        return (c, r) if axis == "column" else (r, c)
+
     rows = scored["rows"]
     scores = scored["scores"]
-    selected = scored["selected"]
+    selected_board = scored["selected"]
+    selected = from_board(selected_board) if selected_board is not None else None
+    cand_uniq = from_board(scored["cand_uniq"])
+    cand_odd = from_board(scored["cand_odd"])
     detail: dict[str, Any] = {
+        "orientation": axis,
         "grid_points": [[[float(p[0]), float(p[1])] for p in row] for row in lattice],
-        "candidate_global_uniq": [scored["cand_uniq"][0] + 1, scored["cand_uniq"][1] + 1],
-        "candidate_row_oddity": [scored["cand_odd"][0] + 1, scored["cand_odd"][1] + 1],
+        "candidate_global_uniq": [cand_uniq[0] + 1, cand_uniq[1] + 1],
+        "candidate_row_oddity": [cand_odd[0] + 1, cand_odd[1] + 1],
         "selected": None,
         "cell_centroid": None,
         "click_point": None,
@@ -606,7 +643,7 @@ def analyze_odd_row(
 
     if selected is None:
         if debug_path:
-            err = _draw_debug(image, debug_path, lattice, None, None, scores)
+            err = _draw_debug(image, debug_path, lattice, None, None, scores, axis)
             if err:
                 detail["debug_error"] = err
         detail["reason"] = scored["reason"]
@@ -657,7 +694,7 @@ def analyze_odd_row(
         }
     )
     if debug_path:
-        err = _draw_debug(image, debug_path, lattice, selected, (click_x, click_y), scores)
+        err = _draw_debug(image, debug_path, lattice, selected, (click_x, click_y), scores, axis)
         if err:
             detail["debug_error"] = err
 

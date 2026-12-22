@@ -25,6 +25,7 @@ import base64
 import ctypes
 import json
 import os
+import re
 import sys
 import time
 from contextvars import ContextVar
@@ -478,10 +479,22 @@ def looks_like_count_grid(text: str) -> bool:
     return any(h in low for h in COUNT_HINTS)
 
 
+def looks_like_odd(text: str) -> bool:
+    """True for "different from its row/column" object grids."""
+    from steamgen.solvers.odd_row import prompt_axis
+
+    return prompt_axis(text or "") is not None
+
+
 def supported_prompt(text: str) -> bool:
     """True when the 520x570 widget prompt has a wired solver."""
     low = (text or "").lower()
-    return "electric" in low or looks_like_jigsaw(low) or looks_like_count_grid(low)
+    return (
+        "electric" in low
+        or looks_like_jigsaw(low)
+        or looks_like_count_grid(low)
+        or looks_like_odd(low)
+    )
 
 
 def classify_family(text: str, info: dict | None = None) -> str:
@@ -500,6 +513,8 @@ def classify_family(text: str, info: dict | None = None) -> str:
         return "instrument-strings"
     if looks_like_count_grid(low) or "legend" in low or "how many" in low or "count" in low:
         return "count-grid"
+    if looks_like_odd(low):
+        return "odd-column" if "column" in low else "odd-row"
     if "overlap" in low:
         return "overlap"
     if "line up three" in low or "matching shapes" in low:
@@ -745,7 +760,7 @@ STEAM_JOIN_RESULTS = {
     1: "success",
     13: "invalid email address",
     17: "disposable email / provider not allowed on Steam",
-    84: "rate limited by Steam (EResult 84), retry later",
+    84: "Steam returned error 84 (EResult enum: k_EResultRateLimitExceeded; live response is a generic try-again error; scope/cooldown unproven)",
 }
 
 
@@ -1098,6 +1113,27 @@ def dump_challenge_visuals(bs: CDP, sid: str, box: dict, out_dir: Path) -> bool:
             continue
         if not info:
             continue
+        try:
+            data_url = ev(bs, csid, CANVAS_PNG_JS)
+            if isinstance(data_url, str) and data_url.startswith("data:image/png;base64,"):
+                (out_dir / "canvas_data.png").write_bytes(
+                    base64.b64decode(data_url.split(",", 1)[1])
+                )
+        except Exception as exc:  # noqa: BLE001
+            log(f"challenge canvas data capture failed: {exc!r}")
+        try:
+            shot = bs.send(
+                "Page.captureScreenshot",
+                {"format": "png",
+                 "clip": {"x": float(box["x"]), "y": float(box["y"]),
+                          "width": float(box["w"]), "height": float(box["h"]),
+                          "scale": 1}},
+                session_id=sid,
+                timeout=10.0,
+            )
+            (out_dir / "frame_shot.png").write_bytes(base64.b64decode(shot["data"]))
+        except Exception as exc:  # noqa: BLE001
+            log(f"challenge frame shot failed: {exc!r}")
         items: list[tuple[str, int, dict]] = []
         for key in ("imgs", "bgs", "canvases"):
             for i, el in enumerate(info.get(key) or []):
@@ -1335,6 +1371,171 @@ def run_count_challenge(bs: CDP, sid: str, box: dict, max_pages: int = 2) -> dic
             break
         time.sleep(0.6)
 
+    ok = len(token) > 100
+    return {
+        "ok": ok,
+        "reason": "" if ok else "no_token",
+        "token": token,
+        "gid": gid,
+        "pages": pages,
+        "prompts": prompts,
+        "token_ts": time.time(),
+    }
+
+
+def _footer_action(bs: CDP, csid: str, info: dict) -> tuple[str, dict] | None:
+    """Return ("verify"|"next", {"x", "y"}) for the current footer button."""
+    act = point_buttons(info)
+    if act:
+        kind, btn = act
+        r = btn.get("r") or {}
+        return kind, {
+            "x": float(r.get("x", 0)) + float(r.get("w", 0)) / 2.0,
+            "y": float(r.get("y", 0)) + float(r.get("h", 0)) / 2.0,
+        }
+    btn = challenge_button(bs, csid)
+    if btn:
+        label = str(btn.get("label") or "").strip().lower()
+        if label in ("verify", "next"):
+            return label, {"x": float(btn["x"]), "y": float(btn["y"])}
+    return None
+
+
+def run_odd_row_challenge(
+    bs: CDP, sid: str, box: dict, max_pages: int = 3
+) -> dict:
+    """Solve "Click the object that is different from its row/column" boards.
+
+    The board is a perspective 4x4 grid painted on the challenge canvas; the
+    solver returns one canvas click point.  Some boards advance automatically
+    after the click, while others expose a Verify/Next footer button.
+    """
+    from steamgen.solvers.odd_row import analyze_odd_row
+
+    out_dir = current_out() / "odd_row"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    token = ""
+    gid = ""
+    prompts: list[str] = []
+    pages = 0
+    while pages < max_pages:
+        matched = attach_challenge2(bs, box)
+        if not matched:
+            return {"ok": False, "reason": "no_target", "pages": pages}
+        csid, info, _tid = matched
+        rect = canvas_rect(info)
+        if rect is None:
+            return {"ok": False, "reason": "no_canvas", "pages": pages}
+        prompt = ((info.get("text") or "").split("\n") or [""])[0].strip()
+        if not looks_like_odd(prompt):
+            return {
+                "ok": False, "reason": "unsupported_prompt",
+                "pages": pages, "prompt": prompt,
+            }
+        page = {
+            "x": box["x"] + rect["x"],
+            "y": box["y"] + rect["y"],
+            "w": rect["w"],
+            "h": rect["h"],
+        }
+        img = capture_canvas(
+            bs, sid, csid, page, out_dir / f"p{pages + 1}.png"
+        )
+        if img is None:
+            return {"ok": False, "reason": "no_capture", "pages": pages}
+        result = analyze_odd_row(
+            img, prompt, debug_path=out_dir / f"p{pages + 1}_vis.png"
+        )
+        points = result.get("points") or []
+        detail = result.get("detail") or {}
+        log(
+            f"odd page {pages + 1}: prompt={prompt!r} "
+            f"selected={detail.get('selected')} points={points} "
+            f"reason={result.get('reason')!r}"
+        )
+        if not points:
+            return {
+                "ok": False, "reason": "no_points", "pages": pages,
+                "detail": result.get("reason"),
+            }
+        pages += 1
+        prompts.append(prompt)
+        scale = img.shape[1] / max(1, rect["w"])
+        for px, py in points:
+            click(
+                bs, sid,
+                box["x"] + rect["x"] + float(px) / scale,
+                box["y"] + rect["y"] + float(py) / scale,
+            )
+            time.sleep(0.25)
+
+        action = None
+        deadline = time.time() + 4.0
+        while time.time() < deadline:
+            token, gid = read_token(bs, sid)
+            if len(token) > 100:
+                break
+            matched = attach_challenge2(bs, box)
+            if matched:
+                csid, info, _tid = matched
+                action = _footer_action(bs, csid, info)
+                if action:
+                    break
+            time.sleep(0.25)
+        if len(token) > 100:
+            break
+        if not action:
+            # Many odd boards advance on their own without a footer button.
+            changed = False
+            for _ in range(15):
+                time.sleep(0.4)
+                token, gid = read_token(bs, sid)
+                if len(token) > 100:
+                    break
+                matched = attach_challenge2(bs, box)
+                if matched:
+                    csid, info, _tid = matched
+                    action = _footer_action(bs, csid, info)
+                    if action:
+                        break
+                    txt2 = ((info.get("text") or "").split("\n") or [""])[0].strip()
+                    if txt2 and txt2 != prompt:
+                        changed = True
+                        break
+            if len(token) > 100:
+                break
+            if changed:
+                continue
+            if not action:
+                status(phase="odd_no_action", page=pages)
+                return {
+                    "ok": False, "reason": "no_action", "pages": pages,
+                    "prompts": prompts,
+                }
+        kind, btn_xy = action
+        click(bs, sid, box["x"] + btn_xy["x"], box["y"] + btn_xy["y"])
+        log(f"odd page {pages}: clicked {kind}")
+        if kind == "next":
+            time.sleep(0.8)
+            continue
+        token, gid = wait_token(bs, sid, 10.0)
+        if len(token) > 100:
+            break
+        matched = attach_challenge2(bs, box)
+        if matched:
+            txt2 = ((matched[1].get("text") or "").split("\n") or [""])[0].strip()
+            if txt2 and txt2 != prompt:
+                time.sleep(0.4)
+                continue
+        token, gid = wait_token(bs, sid, 10.0)
+        if len(token) > 100:
+            break
+        return {
+            "ok": False, "reason": "no_token", "pages": pages,
+            "prompts": prompts,
+        }
+
+    token, gid = read_token(bs, sid)
     ok = len(token) > 100
     return {
         "ok": ok,
@@ -1644,6 +1845,34 @@ def main(argv: list[str] | None = None) -> int:
                     submit=args.submit, email=email, http_submit=args.http_submit,
                 )
 
+            if prompt_text and looks_like_odd(prompt_text):
+                log(f"odd challenge: {prompt_text!r} box={json.dumps(challenge)}")
+                result = run_odd_row_challenge(bs, sid, challenge, args.pages)
+                status(
+                    phase="token" if result["ok"] else f"odd_{result.get('reason')}",
+                    gid=result.get("gid"),
+                    token_len=len(result.get("token") or ""),
+                    pages=result.get("pages"),
+                )
+                if not result["ok"]:
+                    log(f"odd solve failed: {result.get('reason')}")
+                    try:
+                        dump_challenge_visuals(
+                            bs, sid, challenge, current_out() / "unsupported_debug"
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"challenge dump failed: {exc!r}")
+                    return 7
+                log(f"odd solved: token len={len(result['token'])}")
+                return submit_or_save(
+                    bs, sid,
+                    token=result["token"], gid=result["gid"],
+                    token_ts=result["token_ts"],
+                    prompts=" | ".join(result["prompts"]) or prompt_text,
+                    notes={"odd_row": True, "pages": result["pages"]},
+                    submit=args.submit, email=email, http_submit=args.http_submit,
+                )
+
             if prompt_text and looks_like_count_grid(prompt_text):
                 log(f"count challenge: {prompt_text!r} box={json.dumps(challenge)}")
                 result = run_count_challenge(bs, sid, challenge, args.pages)
@@ -1673,14 +1902,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
             if not prompt_text:
-                shot = shot_box(bs, sid, challenge, current_out() / "point_no_prompt.png")
+                unsupported = observed_prompt or prompt_text
+                slug = re.sub(r"[^a-z0-9]+", "_", unsupported.lower()).strip("_")[:48] or "no_prompt"
+                debug_dir = current_out() / "unsupported_debug" / f"{int(time.time())}_{slug}"
+                shot_box(bs, sid, challenge, current_out() / "point_no_prompt.png")
                 try:
-                    dump_challenge_visuals(
-                        bs, sid, challenge, current_out() / "unsupported_debug"
-                    )
+                    dump_challenge_visuals(bs, sid, challenge, debug_dir)
                 except Exception as exc:  # noqa: BLE001
                     log(f"challenge dump failed: {exc!r}")
-                unsupported = observed_prompt or prompt_text
                 status(phase="point_unsupported", prompt=unsupported)
                 log(f"point prompt not recognized: {unsupported!r}")
                 return 5
