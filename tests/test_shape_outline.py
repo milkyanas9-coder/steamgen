@@ -42,7 +42,7 @@ def test_analyze_shape_outline_rejects_unknown_prompt() -> None:
     assert result["moves"] == []
 
 
-@pytest.mark.parametrize("name", ["c1.png", "c2.png", "c3.png"])
+@pytest.mark.parametrize("name", ["c1.png", "c2.png", "c3.png", "c4.png"])
 def test_analyze_shape_outline_on_live_captures(name: str, tmp_path: Path) -> None:
     image = cv2.imread(str(FIXTURES / name))
     assert image is not None

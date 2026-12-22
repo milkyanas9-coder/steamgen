@@ -1766,6 +1766,24 @@ def run_shape_outline_challenge(
             return {"ok": False, "reason": "no_canvas", "pages": pages}
         prompt = ((info.get("text") or "").split("\n") or [""])[0].strip()
         if not looks_like_shape_outline(prompt):
+            # hCaptcha may serve another family on the next round (or after a
+            # rejected answer).  Hand the live board to that family's solver.
+            delegated = None
+            if looks_like_odd(prompt):
+                delegated = run_odd_row_challenge(bs, sid, box)
+            elif looks_like_count_grid(prompt):
+                delegated = run_count_challenge(bs, sid, box)
+            elif looks_like_letter_drag(prompt):
+                delegated = run_letter_drag_challenge(bs, sid, box)
+            if delegated is not None:
+                merged = dict(delegated)
+                merged["pages"] = pages + int(delegated.get("pages") or 0)
+                merged["prompts"] = (
+                    prompts
+                    + ([prompt] if prompt else [])
+                    + list(delegated.get("prompts") or [])
+                )
+                return merged
             return {
                 "ok": False, "reason": "unsupported_prompt",
                 "pages": pages, "prompt": prompt,

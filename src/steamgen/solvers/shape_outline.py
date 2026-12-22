@@ -193,21 +193,52 @@ def _extract_outlines(image: np.ndarray) -> list[dict[str, Any]]:
     return outlines
 
 
-def _extract_pieces(image: np.ndarray) -> list[dict[str, Any]]:
-    height, width = image.shape[:2]
-    b, g, r = [image[..., i].astype(np.int16) for i in range(3)]
-    mx = np.maximum(np.maximum(b, g), r)
-    mn = np.minimum(np.minimum(b, g), r)
-    chroma = mx - mn
+def _tray_cards(image: np.ndarray) -> np.ndarray:
+    """Mask covering the bright grey shape cards inside the right tray.
 
+    The tray background is a darker textured grid, and only the card interior
+    (plus the coloured shapes sitting on it) is bright and near-neutral.  The
+    largest external contours of that bright area give the card region, which
+    lets us ignore stray saturated pixels in the tray's lower background.
+    """
+    height, width = image.shape[:2]
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     x0, y0, x1, y1 = _clip_rect(
         (_TRAY_X0, _TRAY_Y0, _TRAY_X1, _TRAY_Y1), width, height
     )
     raw = np.zeros((height, width), np.uint8)
+    region = hsv[y0:y1, x0:x1]
     raw[y0:y1, x0:x1] = (
-        (chroma[y0:y1, x0:x1] > 28) & (mx[y0:y1, x0:x1] > 90)
+        (region[..., 2] > 155) & (region[..., 1] < 20)
     ).astype(np.uint8)
-    k_close = _odd(width * 0.015, 7)
+    k = _odd(width * 0.02, 9)
+    closed = cv2.morphologyEx(
+        raw, cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)),
+    )
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    cards = np.zeros((height, width), np.uint8)
+    min_area = 0.01 * width * height
+    for contour in contours:
+        if cv2.contourArea(contour) < min_area:
+            continue
+        cv2.drawContours(cards, [contour], -1, 1, -1)
+    return cards
+
+
+def _extract_pieces(image: np.ndarray) -> list[dict[str, Any]]:
+    height, width = image.shape[:2]
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    cards = _tray_cards(image)
+    # Shapes are tinted/striped tiles on the neutral grey card.  Saturation
+    # (rather than max chroma) keeps pale cells of light-green themes together
+    # while the brightness floor rejects the dark "Move" badges.
+    raw = (
+        (hsv[..., 1] > 12)
+        & (hsv[..., 2] > 120)
+        & (cards > 0)
+    ).astype(np.uint8)
+    k_close = _odd(width * 0.006, 5)
     closed = cv2.morphologyEx(
         raw, cv2.MORPH_CLOSE,
         cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close, k_close)),
