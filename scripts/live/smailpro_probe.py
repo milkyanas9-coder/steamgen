@@ -62,8 +62,25 @@ DB_JS = """(async () => {
 })()"""
 
 
+IFRAME_JS = """(() => {
+  const c = document.getElementById('turnstile-temporary-email');
+  const all = [...document.querySelectorAll('iframe, .cf-turnstile, [name="cf-turnstile-response"]')].map(el => {
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return {
+      tag: el.tagName, src: (el.src || '').slice(0, 200), title: el.title || '',
+      x: r.x, y: r.y, w: r.width, h: r.height,
+      display: cs.display, visibility: cs.visibility, opacity: cs.opacity,
+    };
+  });
+  return { containerHTML: c ? c.innerHTML.slice(0, 2000) : null, iframes: all };
+})()"""
+
+
 def main() -> int:
-    seconds = int(sys.argv[1]) if len(sys.argv) > 1 else 80
+    argv = [a for a in sys.argv[1:] if not a.startswith("--")]
+    seconds = int(argv[0]) if argv else 80
+    click_mode = "--click" in sys.argv[1:]
     browser = find_edge()
     port = free_port()
     profile = Path.home() / "smailpro-probe-profile"
@@ -133,6 +150,33 @@ def main() -> int:
             return res.get("result", {}).get("value")
 
         seen = 0
+        if click_mode:
+            clicked = False
+            for attempt in range(14):
+                time.sleep(1)
+                try:
+                    frame_info = ev(IFRAME_JS)
+                    print("FRAME", attempt, json.dumps(frame_info, ensure_ascii=False)[:1600], flush=True)
+                    boxes = [
+                        f for f in (frame_info or {}).get("iframes", [])
+                        if f.get("tag") == "IFRAME" and f.get("w", 0) > 0 and f.get("h", 0) > 0
+                    ]
+                    if boxes:
+                        box = max(boxes, key=lambda f: f["w"] * f["h"])
+                        x = float(box["x"]) + min(30.0, float(box["w"]) / 2)
+                        y = float(box["y"]) + float(box["h"]) / 2
+                        print("CLICK", round(x, 1), round(y, 1), flush=True)
+                        for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                            params = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+                            if kind != "mouseMoved":
+                                params["buttons"] = 1
+                            bs.send("Input.dispatchMouseEvent", params, session_id=sid)
+                        clicked = True
+                        time.sleep(2)
+                        break
+                except Exception as exc:  # noqa: BLE001
+                    print("FRAME error", attempt, exc, flush=True)
+            print("click done:", clicked, flush=True)
         intervals = max(1, seconds // 10)
         for i in range(intervals):
             time.sleep(seconds / intervals)
