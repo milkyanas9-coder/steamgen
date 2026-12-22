@@ -104,6 +104,57 @@ def _inbox_api_base(address: str) -> str:
     return "https://api.sonjj.com/v1/temp_email"
 
 
+def _turnstile_iframe_rect(snapshot: dict) -> list[float] | None:
+    """Find the visible Cloudflare Turnstile widget rect in a DOMSnapshot.
+
+    Datacenter IPs (e.g. GitHub-hosted runners) get an interactive
+    "Verify you are human" checkbox instead of the invisible auto-solving
+    widget.  The widget iframe lives in a closed shadow root, so regular
+    ``document.querySelectorAll`` cannot see it; ``DOMSnapshot`` flattens
+    shadow DOM and includes layout bounds.
+    """
+    strings = snapshot.get("strings") or []
+
+    def text(idx: Any) -> str:
+        if isinstance(idx, int) and 0 <= idx < len(strings):
+            return str(strings[idx])
+        return str(idx)
+
+    for doc in snapshot.get("documents") or []:
+        if not isinstance(doc, dict):
+            continue
+        nodes = doc.get("nodes") or {}
+        layouts = doc.get("layout") or {}
+        if not isinstance(nodes, dict) or not isinstance(layouts, dict):
+            continue
+        bounds = layouts.get("bounds") or []
+        rect_by_node: dict[int, Any] = {}
+        for pos, node_idx in enumerate(layouts.get("nodeIndex") or []):
+            if isinstance(node_idx, int) and pos < len(bounds):
+                rect_by_node[node_idx] = bounds[pos]
+        names = nodes.get("nodeName") or []
+        attr_lists = nodes.get("attributes") or []
+        for idx, name_idx in enumerate(names):
+            if text(name_idx) != "IFRAME":
+                continue
+            attrs = attr_lists[idx] if idx < len(attr_lists) else []
+            joined = " ".join(text(v) for v in (attrs or []))
+            if "challenges.cloudflare.com" not in joined:
+                continue
+            if "Widget containing a Cloudflare security challenge" not in joined:
+                continue
+            rect = rect_by_node.get(idx)
+            if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+                continue
+            try:
+                x, y, w, h = (float(v) for v in rect)
+            except (TypeError, ValueError):
+                continue
+            if w > 0 and h > 0:
+                return [x, y, w, h]
+    return None
+
+
 def select_email_entry(rows: list[dict], address: str | None = None) -> dict | None:
     """Pick the relevant entry out of ``EmailDatabase.emails`` rows."""
     good = [r for r in rows if isinstance(r, dict) and r.get("address") and r.get("key")]
@@ -677,11 +728,69 @@ class SmailProWebInbox:
         self.key = str(entry.get("key") or "")
         return entry
 
+    def _click_turnstile_checkbox(self) -> bool:
+        """Click the interactive Turnstile checkbox if the widget is visible.
+
+        Uses CDP DOMSnapshot + Input.dispatchMouseEvent, which act only inside
+        the hidden-desktop browser (no OS-level input or focus change).
+        Returns True when a click was dispatched.
+        """
+        if self.cdp is None:
+            return False
+        snapshot = self.cdp.send(
+            "DOMSnapshot.captureSnapshot",
+            {"computedStyles": [], "includePaintOrder": False, "includeDOMRects": True},
+            timeout=20.0,
+        )
+        rect = _turnstile_iframe_rect(snapshot)
+        if not rect:
+            return False
+        x, y, w, h = rect
+        # Standard interactive widget is 300x65; the checkbox sits on the left.
+        click_x = x + min(20.0, w / 4.0)
+        click_y = y + h / 2.0
+        for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+            params: dict[str, Any] = {
+                "type": kind,
+                "x": click_x,
+                "y": click_y,
+                "button": "left",
+                "clickCount": 1,
+            }
+            if kind != "mouseMoved":
+                params["buttons"] = 1
+            self.cdp.send("Input.dispatchMouseEvent", params, timeout=10.0)
+        return True
+
+    def _last_captcha_error(self) -> str | None:
+        """Best-effort recent CAPTCHA/Turnstile error text from CDP events."""
+        events = getattr(self.cdp, "events", None) or []
+        for event in reversed(list(events)):
+            if not isinstance(event, dict):
+                continue
+            method = event.get("method")
+            params = event.get("params") or {}
+            if method == "Runtime.consoleAPICalled":
+                for arg in params.get("args") or []:
+                    desc = str((arg or {}).get("description") or "")
+                    if "CAPTCHA" in desc or "Turnstile" in desc:
+                        return desc.splitlines()[0][:160]
+            elif method == "Log.entryAdded":
+                entry = params.get("entry") or {}
+                txt = str(entry.get("text") or "")
+                if "CAPTCHA" in txt or "Turnstile" in txt:
+                    return txt[:160]
+        return None
+
     # -- mailbox API -------------------------------------------------------
     def wait_for_address(self, timeout: float = 60.0, poll: float = 0.6) -> dict:
         """Wait for the fresh profile's auto-created address to appear."""
         deadline = time.monotonic() + max(0.0, timeout)
+        started = time.monotonic()
         last_state: dict = {}
+        last_probe = 0.0
+        last_click = 0.0
+        clicks = 0
         while True:
             try:
                 entry = self._read_entry()
@@ -706,11 +815,31 @@ class SmailProWebInbox:
                 last_state = {}
             if last_state.get("vis") == "hidden":
                 self.log("smailpro: warning: page reports hidden; Turnstile may time out")
-            if time.monotonic() >= deadline:
+            # On flagged/datacenter IPs Turnstile shows an interactive
+            # "Verify you are human" checkbox instead of auto-solving.  Give
+            # the invisible flow a few seconds first, then click once visible.
+            now = time.monotonic()
+            if (
+                clicks < 3
+                and now - started >= 4.0
+                and now - last_click >= 10.0
+                and now - last_probe >= 1.5
+            ):
+                last_probe = now
+                try:
+                    if self._click_turnstile_checkbox():
+                        clicks += 1
+                        last_click = now
+                        self.log("smailpro: clicked Turnstile verification checkbox")
+                except Exception:  # noqa: BLE001 - best effort; keep polling
+                    pass
+            if now >= deadline:
                 addrs = parse_addresses(str(last_state.get("text") or ""))
+                captcha = self._last_captcha_error()
+                suffix = f", captcha={captcha!r}" if captcha else ""
                 raise SmailProWebError(
                     f"no SmailPro address after {timeout:.0f}s "
-                    f"(state={last_state.get('vis')}, addresses={addrs[:3]})"
+                    f"(state={last_state.get('vis')}, addresses={addrs[:3]}{suffix})"
                 )
             time.sleep(poll)
 

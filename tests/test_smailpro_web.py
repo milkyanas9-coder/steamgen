@@ -43,6 +43,83 @@ def test_steam_link_from_html_including_entities_and_redirect() -> None:
     assert steam_link_from_html("<p>nothing here</p>") is None
 
 
+def _turnstile_snapshot(src: str | None = None) -> dict:
+    src = src or (
+        "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/"
+        "turnstile/f/av0/rch/abc/auto/fbE/api/normal?lang=auto"
+    )
+    strings = [
+        "IFRAME",
+        "src",
+        src,
+        "title",
+        "Widget containing a Cloudflare security challenge",
+        "style",
+        "width: 300px; height: 65px;",
+    ]
+    return {
+        "strings": strings,
+        "documents": [
+            {
+                "nodes": {
+                    "nodeName": [0],
+                    "attributes": [[1, 2, 3, 4, 5, 6]],
+                },
+                "layout": {
+                    "nodeIndex": [0],
+                    "bounds": [[16.0, 248.21875, 300.0, 65.0]],
+                },
+            }
+        ],
+    }
+
+
+def test_turnstile_iframe_rect_parses_dom_snapshot() -> None:
+    assert spw._turnstile_iframe_rect(_turnstile_snapshot()) == [
+        16.0, 248.21875, 300.0, 65.0
+    ]
+    assert spw._turnstile_iframe_rect(
+        _turnstile_snapshot("https://example.com/not-a-widget")
+    ) is None
+    assert spw._turnstile_iframe_rect({"strings": [], "documents": []}) is None
+
+
+def test_click_turnstile_checkbox_uses_cdp_input_only() -> None:
+    class FakeCDP:
+        events: list[dict] = []
+
+        def __init__(self, snapshot: dict) -> None:
+            self.snapshot = snapshot
+            self.calls: list[tuple[str, dict, dict]] = []
+
+        def send(self, method: str, params: dict | None = None, **kwargs: object) -> dict:
+            self.calls.append((method, params or {}, dict(kwargs)))
+            if method == "DOMSnapshot.captureSnapshot":
+                return self.snapshot
+            return {}
+
+    inbox = SmailProWebInbox(log=lambda _m: None)
+    fake = FakeCDP(_turnstile_snapshot())
+    inbox.cdp = fake  # type: ignore[assignment]
+    assert inbox._click_turnstile_checkbox() is True
+    input_calls = [c for c in fake.calls if c[0] == "Input.dispatchMouseEvent"]
+    assert [c[1]["type"] for c in input_calls] == [
+        "mouseMoved", "mousePressed", "mouseReleased"
+    ]
+    assert input_calls[1][1]["x"] == 36.0
+    assert abs(input_calls[1][1]["y"] - 280.71875) < 1e-6
+    assert all(c[1]["button"] == "left" for c in input_calls)
+
+    fake_missing = FakeCDP(
+        _turnstile_snapshot("https://example.com/not-a-widget")
+    )
+    inbox.cdp = fake_missing  # type: ignore[assignment]
+    assert inbox._click_turnstile_checkbox() is False
+    assert not [
+        c for c in fake_missing.calls if c[0] == "Input.dispatchMouseEvent"
+    ]
+
+
 def test_wait_for_steam_link_opens_only_new_messages() -> None:
     class FakeInbox(SmailProWebInbox):
         def __init__(self) -> None:
