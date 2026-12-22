@@ -32,6 +32,8 @@ STATE_JS = """(() => ({
   })),
   turnstile: typeof turnstile !== 'undefined',
   turnstileWidgets: document.querySelectorAll('.cf-turnstile, [name="cf-turnstile-response"]').length,
+  tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  lang: navigator.language,
   bodyLen: (document.body.innerText || '').length,
   htmlLen: document.documentElement.outerHTML.length,
 }))()"""
@@ -61,6 +63,7 @@ DB_JS = """(async () => {
 
 
 def main() -> int:
+    seconds = int(sys.argv[1]) if len(sys.argv) > 1 else 80
     browser = find_edge()
     port = free_port()
     profile = Path.home() / "smailpro-probe-profile"
@@ -75,9 +78,17 @@ def main() -> int:
         "--disable-background-timer-throttling",
         "--window-size=1280,900",
         "--window-position=0,0",
+        "--lang=en-US",
         "--new-window",
         URL,
     ]
+    egress_tz = None
+    try:
+        info = requests.get("https://ipinfo.io/json", timeout=10).json()
+        egress_tz = str(info.get("timezone") or "").strip() or None
+        print("egress ip:", info.get("ip"), "tz:", egress_tz, flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print("ipinfo failed:", exc, flush=True)
     print("browser:", browser, flush=True)
     proc = launch_on_hidden_desktop(browser, flags)
     print("pid:", proc.pid, flush=True)
@@ -104,6 +115,13 @@ def main() -> int:
                 bs.send(method, session_id=sid)
             except Exception as exc:  # noqa: BLE001
                 print("enable failed:", method, exc, flush=True)
+        if egress_tz:
+            try:
+                bs.send("Emulation.setTimezoneOverride", {"timezoneId": egress_tz}, session_id=sid)
+                bs.send("Emulation.setLocaleOverride", {"locale": "en-US"}, session_id=sid)
+                print("overrides set to", egress_tz, "en-US", flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print("override failed:", exc, flush=True)
         bs.send("Page.navigate", {"url": URL}, session_id=sid)
 
         def ev(expr: str):
@@ -115,8 +133,9 @@ def main() -> int:
             return res.get("result", {}).get("value")
 
         seen = 0
-        for i in range(8):
-            time.sleep(10)
+        intervals = max(1, seconds // 10)
+        for i in range(intervals):
+            time.sleep(seconds / intervals)
             try:
                 print("STATE", i, json.dumps(ev(STATE_JS), ensure_ascii=False)[:2200], flush=True)
             except Exception as exc:  # noqa: BLE001
