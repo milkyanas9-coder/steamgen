@@ -25,6 +25,10 @@ on:
         description: "Max join/hCaptcha attempts before giving up"
         type: string
         default: "3"
+      warp:
+        description: "Route signup traffic through free Cloudflare WARP before running"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -79,6 +83,73 @@ jobs:
         shell: pwsh
         run: |
           python -c "from steamgen.win_desktop import find_edge; print('browser:', find_edge())"
+
+      # Steam rejects GitHub-hosted runner (Azure) egress with success:105.
+      # Install the free consumer Cloudflare WARP client and tunnel only the
+      # signup step (models are already cached).  WARP is a TUN interface, so
+      # the hidden browser and the direct-egress HTTP session both use it.
+      - name: Route signup traffic through Cloudflare WARP
+        if: ${{ inputs.warp }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+
+          function Get-EgressInfo {
+            $trace = (Invoke-WebRequest -Uri "https://www.cloudflare.com/cdn-cgi/trace" -UseBasicParsing).Content
+            $fields = @{}
+            foreach ($line in ($trace -split "`n")) {
+              $parts = $line.Trim() -split "=", 2
+              if ($parts.Count -eq 2) { $fields[$parts[0]] = $parts[1] }
+            }
+            return $fields
+          }
+
+          $before = Get-EgressInfo
+          Write-Host "Before WARP: ip=$($before['ip']) loc=$($before['loc']) warp=$($before['warp'])"
+
+          $msi = Join-Path $env:RUNNER_TEMP "cloudflare-warp.msi"
+          Invoke-WebRequest -Uri "https://downloads.cloudflareclient.com/v1/download/windows/ga" -OutFile $msi
+          Write-Host "Downloaded WARP installer ($((Get-Item $msi).Length) bytes)"
+
+          $install = Start-Process msiexec.exe -ArgumentList @("/i", "`"$msi`"", "/qn", "/norestart") -Wait -PassThru
+          Write-Host "msiexec exit code: $($install.ExitCode)"
+          if ($install.ExitCode -ne 0 -and $install.ExitCode -ne 3010) {
+            throw "Cloudflare WARP install failed with exit code $($install.ExitCode)"
+          }
+          Get-Process -Name "Cloudflare WARP" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+          $warpCli = "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe"
+          if (-not (Test-Path $warpCli)) {
+            throw "warp-cli.exe not found after install"
+          }
+
+          # Wait for the WARP daemon to accept CLI calls.
+          $daemonReady = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            & $warpCli --accept-tos status *> $null
+            if ($LASTEXITCODE -eq 0) { $daemonReady = $true; break }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $daemonReady) { throw "WARP daemon did not become ready" }
+
+          & $warpCli --accept-tos registration new
+          if ($LASTEXITCODE -ne 0) { throw "WARP registration failed" }
+          & $warpCli --accept-tos connect
+          if ($LASTEXITCODE -ne 0) { throw "WARP connect failed" }
+
+          $connected = $false
+          for ($i = 0; $i -lt 45; $i++) {
+            $status = (& $warpCli --accept-tos status 2>&1 | Out-String).Trim()
+            Write-Host "WARP status: $status"
+            if ($status -match "\bConnected\b") { $connected = $true; break }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $connected) { throw "WARP did not reach Connected status" }
+
+          $after = Get-EgressInfo
+          Write-Host "After WARP:  ip=$($after['ip']) loc=$($after['loc']) warp=$($after['warp']) colo=$($after['colo'])"
+          if ($after['warp'] -ne "on") { throw "WARP tunnel is not active (warp=$($after['warp']))" }
 
       - name: Run Steam account generator
         shell: pwsh
