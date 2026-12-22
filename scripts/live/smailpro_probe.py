@@ -203,7 +203,7 @@ def main() -> int:
                 except Exception as exc:  # noqa: BLE001
                     print("FRAME error", attempt, exc, flush=True)
             print("click done:", clicked, flush=True)
-        def snapshot_turnstile() -> None:
+        def snapshot_turnstile(click: bool = False) -> list[float] | None:
             try:
                 snap = bs.send("DOMSnapshot.captureSnapshot",
                                {"computedStyles": [], "includePaintOrder": False,
@@ -223,13 +223,28 @@ def main() -> int:
                         joined = " ".join([name, *attrs])
                         if any(k in joined.lower() for k in ("iframe", "turnstile", "challenge", "verify", "checkbox", "cf-turnstile")):
                             print("SNAP", i, name, attrs[:16], "rect=", rect_by_node.get(i), flush=True)
+                        rect = rect_by_node.get(i)
+                        if (name == "IFRAME" and rect and "challenges.cloudflare.com" in joined
+                                and "Widget containing a Cloudflare security challenge" in joined):
+                            x, y, w, h = [float(v) for v in rect]
+                            print("TURNSTILE_IFRAME", x, y, w, h, "click=", click, flush=True)
+                            if click:
+                                cx, cy = x + 20.0, y + h / 2
+                                print("TURNSTILE_CLICK", cx, cy, flush=True)
+                                for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                                    params = {"type": kind, "x": cx, "y": cy, "button": "left", "clickCount": 1}
+                                    if kind != "mouseMoved":
+                                        params["buttons"] = 1
+                                    bs.send("Input.dispatchMouseEvent", params, session_id=sid)
+                                return rect
             except Exception as exc:  # noqa: BLE001
                 print("SNAP error", exc, flush=True)
+            return None
         intervals = max(1, seconds // 10)
         for i in range(intervals):
             time.sleep(seconds / intervals)
             if i == 0:
-                snapshot_turnstile()
+                snapshot_turnstile(click=True)
             try:
                 print("STATE", i, json.dumps(ev(STATE_JS), ensure_ascii=False)[:2200], flush=True)
             except Exception as exc:  # noqa: BLE001

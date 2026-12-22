@@ -29,7 +29,7 @@ jobs:
           python -m pip install requests websockets
       - name: Probe SmailPro (Chrome)
         shell: pwsh
-        run: python scripts/live/smailpro_probe.py 25
+        run: python scripts/live/smailpro_probe.py 35
       - name: Upload probe screenshot
         if: always()
         uses: actions/upload-artifact@v5
