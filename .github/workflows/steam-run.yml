@@ -29,6 +29,10 @@ on:
         description: "Route signup traffic through the HTTPS egress proxy in the SIGNUP_PROXY_URL secret"
         type: boolean
         default: true
+      proxy_rotations:
+        description: "Max automatic proxy switches when Steam refuses the egress IP (success:105)"
+        type: string
+        default: "2"
       warp:
         description: "Route signup traffic through Cloudflare WARP instead (WARP still gets Steam success:105)"
         type: boolean
@@ -172,6 +176,9 @@ jobs:
         shell: pwsh
         env:
           STEAMGEN_PROXY_URL: ${{ inputs.proxy && secrets.SIGNUP_PROXY_URL || '' }}
+          # URnetwork API token used only to swap to a fresh free HTTPS proxy
+          # when Steam answers success:105 (VPN/proxy/datacenter IP refusal).
+          STEAMGEN_URNETWORK_JWT: ${{ inputs.proxy && secrets.URNETWORK_BY_JWT || '' }}
         run: |
           $names = "${{ inputs.names }}".Trim()
           if (-not $names) {
@@ -183,6 +190,7 @@ jobs:
             "--names", $names,
             "--timeout", "${{ inputs.mail_timeout }}",
             "--attempts", "${{ inputs.attempts }}",
+            "--proxy-rotations", "${{ inputs.proxy_rotations }}",
             "--poll", "5"
           )
           if ("${{ inputs.hybrid }}" -eq "true") {

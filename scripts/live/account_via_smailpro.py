@@ -54,6 +54,27 @@ from steamgen.win_desktop import (  # noqa: E402
 
 JOIN_URL = "https://store.steampowered.com/join/?l=english"
 LEDGER = ROOT / "artifacts" / "emails" / "smailpro_accounts.json"
+EXIT_IP_REFUSED = 11
+
+
+def _fresh_json(path: Path, attempt_started: float) -> dict | None:
+    """Read a per-attempt JSON file only when written by this attempt."""
+    try:
+        if path.stat().st_mtime < attempt_started - 1.0:
+            return None
+        data = json.loads(path.read_text(encoding="utf8"))
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _submit_is_ip_error(jf, attempt_started: float) -> bool:
+    out = jf.current_out()
+    verdict = _fresh_json(out / "submit_verdict.json", attempt_started)
+    if netproxy.is_ip_error_verdict(verdict):
+        return True
+    result = _fresh_json(out / "submit_result.json", attempt_started)
+    return netproxy.is_ip_error_verdict(result)
 
 
 def _free_port() -> int:
@@ -77,8 +98,8 @@ class _RedactingStream:
 
 
 def _install_redacting_streams() -> None:
-    if not netproxy.proxy_url():
-        return
+    # Always wrap: the proxy may be rotated mid-run to a URL whose secret was
+    # not in the environment when the process started.
     if not isinstance(sys.stdout, _RedactingStream):
         sys.stdout = _RedactingStream(sys.stdout)
     if not isinstance(sys.stderr, _RedactingStream):
@@ -271,6 +292,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--poll", type=float, default=5.0, help="seconds between inbox polls")
     ap.add_argument("--attempts", type=int, default=3,
                     help="max join attempts on non-submitting challenge failures")
+    ap.add_argument(
+        "--proxy-rotations",
+        type=int,
+        default=2,
+        help="max automatic proxy switches when Steam refuses the egress IP "
+             "(success:105); each switch restarts the flow with a fresh proxy",
+    )
     ap.add_argument("--key-file", default=None)
     ap.add_argument(
         "--hybrid",
@@ -280,12 +308,41 @@ def main(argv: list[str] | None = None) -> int:
              "account over plain HTTP with the browser's cookies + token",
     )
     args = ap.parse_args(argv)
+    _install_redacting_streams()
     try:
-        _install_redacting_streams()
+        netproxy.proxy_url()
     except ValueError as exc:
         print(f"proxy config error: {exc}", file=sys.stderr)
         return 2
 
+    rotations = 0
+    limit = max(0, args.proxy_rotations)
+    while True:
+        rc = _run_once(args)
+        if rc != EXIT_IP_REFUSED:
+            return rc
+        if rotations >= limit:
+            print(
+                "Steam refused the submit for the current egress IP and the "
+                f"proxy rotation limit was reached ({limit})",
+                file=sys.stderr,
+            )
+            return 10
+        rotations += 1
+        print(
+            "Steam refused the submit for the current egress IP; switching "
+            f"proxy ({rotations}/{limit})",
+            flush=True,
+        )
+        try:
+            netproxy.rotate_proxy(reason="steam_ip_refusal")
+        except Exception as exc:  # noqa: BLE001 - report without leaking secrets
+            print(f"proxy switch failed: {netproxy.redact(exc)}", file=sys.stderr)
+            return 10
+        print("proxy switched; restarting account flow", flush=True)
+
+
+def _run_once(args: argparse.Namespace) -> int:
     inbox: SmailProWebInbox | None = None
     key: str | None = None
     resume = bool(args.resume_email)
@@ -405,19 +462,18 @@ def main(argv: list[str] | None = None) -> int:
                 # without a token; require a verdict file written by this attempt.
                 # Use this run's isolated probe directory (legacy path for direct
                 # single runs) so parallel runs never read another account's verdict.
-                verdict = jf.current_out() / "submit_verdict.json"
-                try:
-                    fresh = verdict.stat().st_mtime >= attempt_started - 1.0
-                    v = json.loads(verdict.read_text(encoding="utf8"))
-                    accepted_rc = v.get("success") if fresh else None
-                except Exception:  # noqa: BLE001
-                    accepted_rc = None
+                v = _fresh_json(jf.current_out() / "submit_verdict.json", attempt_started)
+                accepted_rc = v.get("success") if v else None
                 if accepted_rc == 1:
                     accepted = True
                     break
                 print("join returned 0 without an accepted submit; retrying", flush=True)
                 continue
             if rc == 10:
+                if _submit_is_ip_error(jf, attempt_started):
+                    print("submit refused for the current egress IP; proxy switch needed",
+                          flush=True)
+                    return EXIT_IP_REFUSED
                 print("submit was not accepted (see submit_verdict.json hint); stopping",
                       flush=True)
                 return 10
