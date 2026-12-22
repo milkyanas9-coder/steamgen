@@ -21,6 +21,10 @@ on:
         description: "Seconds to wait for the Steam verification mail"
         type: string
         default: "300"
+      attempts:
+        description: "Max join/hCaptcha attempts before giving up"
+        type: string
+        default: "3"
 
 permissions:
   contents: read
@@ -88,6 +92,7 @@ jobs:
             "--label", "gh_run_${{ github.run_number }}",
             "--names", $names,
             "--timeout", "${{ inputs.mail_timeout }}",
+            "--attempts", "${{ inputs.attempts }}",
             "--poll", "5"
           )
           if ("${{ inputs.hybrid }}" -eq "true") {
@@ -98,3 +103,18 @@ jobs:
           $rc = $LASTEXITCODE
           Write-Host "generator exit code: $rc"
           exit $rc
+
+      # Temporary diagnostic: only challenge screenshots (no credentials,
+      # tokens, vaults, or page state) to understand unsupported hCaptcha boards.
+      - name: Upload challenge screenshots (diagnostic)
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: challenge-debug-${{ github.run_id }}
+          path: |
+            artifacts/runs/steam_client_probe/unsupported_debug/*.png
+            artifacts/runs/steam_client_probe/unsupported_challenge.png
+            artifacts/runs/steam_client_probe/point_no_prompt.png
+            artifacts/runs/steam_client_probe/jigsaw/*.png
+          if-no-files-found: ignore
+          retention-days: 1

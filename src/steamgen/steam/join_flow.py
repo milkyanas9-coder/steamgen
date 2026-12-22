@@ -1570,14 +1570,23 @@ def main(argv: list[str] | None = None) -> int:
         # ---- point boards (520x570, no tile buttons) --------------------
         if challenge["w"] >= 470:
             prompt_text = ""
-            deadline = time.time() + 20
+            observed_prompt = ""
+            started_wait = time.time()
+            deadline = started_wait + 20
             while time.time() < deadline:
                 matched = attach_challenge2(bs, challenge)
                 if matched:
                     txt = matched[1].get("text") or ""
                     first = (txt.split("\n") or [""])[0].strip()
+                    if first:
+                        observed_prompt = first
                     if supported_prompt(first):
                         prompt_text = first
+                        break
+                    # A non-empty unsupported prompt will not change family
+                    # while the same board is open; fail fast so the caller can
+                    # retry instead of burning the full 20s wait.
+                    if first and time.time() - started_wait >= 1.0:
                         break
                 time.sleep(0.4)
             if not prompt_text:
@@ -1587,6 +1596,8 @@ def main(argv: list[str] | None = None) -> int:
                 if matched:
                     txt = matched[1].get("text") or ""
                     first = (txt.split("\n") or [""])[0].strip()
+                    if first:
+                        observed_prompt = first
                     if supported_prompt(first):
                         prompt_text = first
 
@@ -1669,8 +1680,9 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except Exception as exc:  # noqa: BLE001
                     log(f"challenge dump failed: {exc!r}")
-                status(phase="point_unsupported", prompt=prompt_text)
-                log(f"point prompt not recognized: {prompt_text!r}")
+                unsupported = observed_prompt or prompt_text
+                status(phase="point_unsupported", prompt=unsupported)
+                log(f"point prompt not recognized: {unsupported!r}")
                 return 5
 
             log(f"point challenge: {prompt_text!r} box={json.dumps(challenge)}")
