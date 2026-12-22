@@ -44,6 +44,10 @@ from steamgen.steam import http_signup
 
 OUT = ROOT / "artifacts" / "runs" / "steam_client_probe"
 BROWSER = "http://127.0.0.1:8080"
+# A challenge canvas that never paints (hCaptcha shows a blank board, often
+# with a transient "Please try again." while the egress IP is slow/refused).
+# The caller treats this as an IP-related refusal and rotates the proxy.
+EXIT_CHALLENGE_EGRESS = 12
 EMAIL = "samanzasamanzo@gmail.com"
 STATUS = OUT / "auto_status.json"
 LOG = OUT / "auto_solver.log"
@@ -493,6 +497,20 @@ def looks_like_letter_drag(text: str) -> bool:
     return _looks(text or "")
 
 
+def looks_like_shape_outline(text: str) -> bool:
+    """True for "Drag each shape to its matching outline" boards."""
+    from steamgen.solvers.shape_outline import is_shape_outline_prompt
+
+    return is_shape_outline_prompt(text or "")
+
+
+def canvas_is_blank(img: np.ndarray | None) -> bool:
+    """True for a missing or uniform canvas (e.g. all-black while loading)."""
+    if img is None or not getattr(img, "size", 0):
+        return True
+    return float(img.std()) < 1.0
+
+
 def supported_prompt(text: str) -> bool:
     """True when the 520x570 widget prompt has a wired solver."""
     low = (text or "").lower()
@@ -502,6 +520,7 @@ def supported_prompt(text: str) -> bool:
         or looks_like_count_grid(low)
         or looks_like_odd(low)
         or looks_like_letter_drag(low)
+        or looks_like_shape_outline(low)
     )
 
 
@@ -525,6 +544,8 @@ def classify_family(text: str, info: dict | None = None) -> str:
         return "odd-column" if "column" in low else "odd-row"
     if looks_like_letter_drag(low):
         return "letter-drag"
+    if looks_like_shape_outline(low):
+        return "shape-outline"
     if "overlap" in low:
         return "overlap"
     if "line up three" in low or "matching shapes" in low:
@@ -1449,11 +1470,18 @@ def run_odd_row_challenge(
             "w": rect["w"],
             "h": rect["h"],
         }
-        img = capture_canvas(
-            bs, sid, csid, page, out_dir / f"p{pages + 1}.png"
-        )
+        img = None
+        for _attempt in range(20):
+            img = capture_canvas(
+                bs, sid, csid, page, out_dir / f"p{pages + 1}.png"
+            )
+            if img is not None and not canvas_is_blank(img):
+                break
+            time.sleep(0.4)
         if img is None:
             return {"ok": False, "reason": "no_capture", "pages": pages}
+        if canvas_is_blank(img):
+            return {"ok": False, "reason": "challenge_blank", "pages": pages}
         result = analyze_odd_row(
             img, prompt, debug_path=out_dir / f"p{pages + 1}_vis.png"
         )
@@ -1612,6 +1640,8 @@ def run_letter_drag_challenge(
                 if result.get("ok"):
                     break
             time.sleep(0.35)
+        if not result.get("ok") and canvas_is_blank(img):
+            result = {"ok": False, "reason": "challenge_blank"}
         (out_dir / f"p{pages + 1}_plan.json").write_text(
             json.dumps(result, indent=2, ensure_ascii=False), encoding="utf8"
         )
@@ -1677,6 +1707,155 @@ def run_letter_drag_challenge(
         kind, btn_xy = action
         click(bs, sid, box["x"] + btn_xy["x"], box["y"] + btn_xy["y"])
         log(f"letter page {pages}: clicked {kind}")
+        token, gid = wait_token(bs, sid, 10.0)
+        if len(token) > 100:
+            break
+        matched = attach_challenge2(bs, box)
+        if matched:
+            txt2 = ((matched[1].get("text") or "").split("\n") or [""])[0].strip()
+            if txt2 and txt2 != prompt:
+                time.sleep(0.4)
+                continue
+        if kind == "next":
+            time.sleep(0.5)
+            continue
+        return {
+            "ok": False, "reason": "no_token", "pages": pages,
+            "prompts": prompts,
+        }
+
+    if len(token) <= 100:
+        token, gid = read_token(bs, sid)
+    ok = len(token) > 100
+    return {
+        "ok": ok,
+        "reason": "" if ok else "no_token",
+        "token": token,
+        "gid": gid,
+        "pages": pages,
+        "prompts": prompts,
+        "token_ts": time.time(),
+    }
+
+
+def run_shape_outline_challenge(
+    bs: CDP, sid: str, box: dict, *, max_pages: int = 2
+) -> dict:
+    """Solve "Drag each shape to its matching outline" boards.
+
+    The canvas has a colourful board with white outline polyiamonds on the
+    left and filled striped shapes in a tray on the right.  Each tray shape is
+    dragged onto the outline with the same silhouette; the footer then flips
+    from Skip to Verify (or the challenge advances/submits by itself).
+    """
+    from steamgen.solvers.shape_outline import analyze_shape_outline
+
+    out_dir = current_out() / "shape_outline"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    token = ""
+    gid = ""
+    prompts: list[str] = []
+    pages = 0
+    while pages < max_pages:
+        matched = attach_challenge2(bs, box)
+        if not matched:
+            return {"ok": False, "reason": "no_target", "pages": pages}
+        csid, info, _tid = matched
+        rect = canvas_rect(info)
+        if rect is None:
+            return {"ok": False, "reason": "no_canvas", "pages": pages}
+        prompt = ((info.get("text") or "").split("\n") or [""])[0].strip()
+        if not looks_like_shape_outline(prompt):
+            return {
+                "ok": False, "reason": "unsupported_prompt",
+                "pages": pages, "prompt": prompt,
+            }
+        page = {
+            "x": box["x"] + rect["x"],
+            "y": box["y"] + rect["y"],
+            "w": rect["w"],
+            "h": rect["h"],
+        }
+        img = None
+        result: dict = {"ok": False, "reason": "no_capture"}
+        for _attempt in range(20):
+            img = capture_canvas(
+                bs, sid, csid, page, out_dir / f"p{pages + 1}.png"
+            )
+            if img is not None and not canvas_is_blank(img):
+                result = analyze_shape_outline(
+                    img, prompt, debug_path=out_dir / f"p{pages + 1}_vis.png"
+                )
+                if result.get("ok"):
+                    break
+            time.sleep(0.4)
+        if not result.get("ok") and canvas_is_blank(img):
+            result = {"ok": False, "reason": "challenge_blank"}
+        (out_dir / f"p{pages + 1}_plan.json").write_text(
+            json.dumps(result, indent=2, ensure_ascii=False), encoding="utf8"
+        )
+        log(
+            f"shape-outline page {pages + 1}: prompt={prompt!r} "
+            f"ok={result.get('ok')} moves={json.dumps(result.get('moves'))} "
+            f"reason={result.get('reason')!r}"
+        )
+        if not result.get("ok") or img is None:
+            return {
+                "ok": False,
+                "reason": result.get("reason") or "shape_outline_failed",
+                "pages": pages,
+                "prompt": prompt,
+                "detail": result,
+            }
+
+        scale = img.shape[1] / max(1, rect["w"])
+        for move in result.get("moves") or []:
+            sx = box["x"] + rect["x"] + float(move["start"][0]) / scale
+            sy = box["y"] + rect["y"] + float(move["start"][1]) / scale
+            ex = box["x"] + rect["x"] + float(move["end"][0]) / scale
+            ey = box["y"] + rect["y"] + float(move["end"][1]) / scale
+            path = bs.drag((sx, sy), (ex, ey), session_id=sid)
+            log(
+                f"shape-outline page {pages + 1}: dragged "
+                f"({sx:.1f},{sy:.1f}) -> ({ex:.1f},{ey:.1f}) "
+                f"({len(path)} pts)"
+            )
+            time.sleep(0.35)
+        pages += 1
+        prompts.append(prompt)
+
+        action = None
+        prompt_changed = False
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            token, gid = read_token(bs, sid)
+            if len(token) > 100:
+                break
+            matched = attach_challenge2(bs, box)
+            if matched:
+                csid, info, _tid = matched
+                action = _footer_action(bs, csid, info)
+                if action:
+                    break
+                txt2 = ((info.get("text") or "").split("\n") or [""])[0].strip()
+                if txt2 and txt2 != prompt:
+                    prompt_changed = True
+                    break
+            time.sleep(0.25)
+        if len(token) > 100:
+            break
+        if prompt_changed:
+            time.sleep(0.4)
+            continue
+        if not action:
+            status(phase="shape_outline_no_action", page=pages)
+            return {
+                "ok": False, "reason": "no_action", "pages": pages,
+                "prompts": prompts,
+            }
+        kind, btn_xy = action
+        click(bs, sid, box["x"] + btn_xy["x"], box["y"] + btn_xy["y"])
+        log(f"shape-outline page {pages}: clicked {kind}")
         token, gid = wait_token(bs, sid, 10.0)
         if len(token) > 100:
             break
@@ -2022,6 +2201,8 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     except Exception as exc:  # noqa: BLE001
                         log(f"challenge dump failed: {exc!r}")
+                    if result.get("reason") in ("challenge_error", "challenge_blank"):
+                        return EXIT_CHALLENGE_EGRESS
                     return 7
                 log(f"odd solved: token len={len(result['token'])}")
                 return submit_or_save(
@@ -2052,6 +2233,8 @@ def main(argv: list[str] | None = None) -> int:
                         dump_challenge_visuals(bs, sid, challenge, debug_dir)
                     except Exception as exc:  # noqa: BLE001
                         log(f"challenge dump failed: {exc!r}")
+                    if result.get("reason") in ("challenge_error", "challenge_blank"):
+                        return EXIT_CHALLENGE_EGRESS
                     return 7
                 log(f"letter solved: token len={len(result['token'])}")
                 return submit_or_save(
@@ -2060,6 +2243,45 @@ def main(argv: list[str] | None = None) -> int:
                     token_ts=result["token_ts"],
                     prompts=" | ".join(result["prompts"]) or prompt_text,
                     notes={"letter_drag": True, "pages": result["pages"]},
+                    submit=args.submit, email=email, http_submit=args.http_submit,
+                )
+
+            if prompt_text and looks_like_shape_outline(prompt_text):
+                log(f"shape-outline challenge: {prompt_text!r} box={json.dumps(challenge)}")
+                result = run_shape_outline_challenge(bs, sid, challenge)
+                status(
+                    phase="token" if result["ok"] else f"shape_outline_{result.get('reason')}",
+                    gid=result.get("gid"),
+                    token_len=len(result.get("token") or ""),
+                    pages=result.get("pages"),
+                )
+                if not result["ok"]:
+                    log(
+                        "shape-outline solve failed: "
+                        f"{result.get('reason')} detail={result.get('detail')}"
+                    )
+                    try:
+                        slug = re.sub(
+                            r"[^a-z0-9]+", "_", prompt_text.lower()
+                        ).strip("_")[:40] or "shape_outline"
+                        debug_dir = (
+                            current_out()
+                            / "unsupported_debug"
+                            / f"{int(time.time())}_shape_{slug}"
+                        )
+                        dump_challenge_visuals(bs, sid, challenge, debug_dir)
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"challenge dump failed: {exc!r}")
+                    if result.get("reason") in ("challenge_error", "challenge_blank"):
+                        return EXIT_CHALLENGE_EGRESS
+                    return 7
+                log(f"shape-outline solved: token len={len(result['token'])}")
+                return submit_or_save(
+                    bs, sid,
+                    token=result["token"], gid=result["gid"],
+                    token_ts=result["token_ts"],
+                    prompts=" | ".join(result["prompts"]) or prompt_text,
+                    notes={"shape_outline": True, "pages": result["pages"]},
                     submit=args.submit, email=email, http_submit=args.http_submit,
                 )
 
@@ -2080,6 +2302,8 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     except Exception as exc:  # noqa: BLE001
                         log(f"challenge dump failed: {exc!r}")
+                    if result.get("reason") in ("challenge_error", "challenge_blank"):
+                        return EXIT_CHALLENGE_EGRESS
                     return 7
                 log(f"count solved: token len={len(result['token'])}")
                 return submit_or_save(

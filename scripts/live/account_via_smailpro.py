@@ -55,6 +55,16 @@ from steamgen.win_desktop import (  # noqa: E402
 JOIN_URL = "https://store.steampowered.com/join/?l=english"
 LEDGER = ROOT / "artifacts" / "emails" / "smailpro_accounts.json"
 EXIT_IP_REFUSED = 11
+JOIN_CHALLENGE_EGRESS = 12
+
+
+def _is_captcha_egress_error(exc: object) -> bool:
+    """True when SmailPro's Turnstile reports a CAPTCHA failure/timeout."""
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in ("captcha failed", "captcha error", "captcha timeout")
+    )
 
 
 def _fresh_json(path: Path, attempt_started: float) -> dict | None:
@@ -323,14 +333,14 @@ def main(argv: list[str] | None = None) -> int:
             return rc
         if rotations >= limit:
             print(
-                "Steam refused the submit for the current egress IP and the "
+                "The current egress IP was refused (Steam/hCaptcha) and the "
                 f"proxy rotation limit was reached ({limit})",
                 file=sys.stderr,
             )
             return 10
         rotations += 1
         print(
-            "Steam refused the submit for the current egress IP; switching "
+            "The current egress IP was refused (Steam/hCaptcha); switching "
             f"proxy ({rotations}/{limit})",
             flush=True,
         )
@@ -374,6 +384,8 @@ def _run_once(args: argparse.Namespace) -> int:
         except SmailProWebError as exc:
             print(f"smailpro web failed: {exc}", file=sys.stderr)
             inbox.close()
+            if _is_captcha_egress_error(exc):
+                return EXIT_IP_REFUSED
             return 3
         email = created["email"]
         since = int(created.get("timestamp") or time.time())
@@ -413,6 +425,8 @@ def _run_once(args: argparse.Namespace) -> int:
         except SmailProWebError as exc:
             print(f"smailpro web failed: {exc}", file=sys.stderr)
             inbox.close()
+            if _is_captcha_egress_error(exc):
+                return EXIT_IP_REFUSED
             return 3
         email = created["email"]
         since = int(created.get("timestamp") or time.time())
@@ -477,6 +491,13 @@ def _run_once(args: argparse.Namespace) -> int:
                 print("submit was not accepted (see submit_verdict.json hint); stopping",
                       flush=True)
                 return 10
+            if rc == JOIN_CHALLENGE_EGRESS:
+                print(
+                    "hCaptcha errored/blanked the challenge for the current "
+                    "egress IP; proxy switch needed",
+                    flush=True,
+                )
+                return EXIT_IP_REFUSED
             if rc == 8:
                 print("stale token; stopping", flush=True)
                 return 8

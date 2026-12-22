@@ -397,7 +397,7 @@ def rotate_proxy(*, reason: str = "") -> str:
         },
     }
     data: dict | None = None
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             data = _urnetwork_request(
                 "POST", "/network/auth-client", jwt=jwt, body=payload
@@ -405,13 +405,16 @@ def rotate_proxy(*, reason: str = "") -> str:
             break
         except RuntimeError as exc:
             message = str(exc).lower()
-            retryable = (
-                "active proxy" in message
-                or "new proxies a minute" in message
-            )
-            if attempt == 0 and retryable:
+            delay: float | None = None
+            if "new proxies a minute" in message or "rate limit" in message:
+                # Free plan allows a handful of new proxies per minute; wait
+                # out the window instead of failing the rotation.
+                delay = 22.0
+            elif "active proxy" in message:
                 # Removal can take a moment to release the free-plan cap.
-                time.sleep(2.0)
+                delay = 2.0
+            if attempt < 2 and delay is not None:
+                time.sleep(delay)
                 try:
                     stale = _proxy_clients(
                         _urnetwork_request("GET", "/network/proxies", jwt=jwt)

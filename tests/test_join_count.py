@@ -161,3 +161,32 @@ def test_odd_prompt_helpers() -> None:
     assert jf.supported_prompt(letter)
     assert jf.classify_family(letter) == "letter-drag"
     assert not jf.supported_prompt("Drag the letters below to fill in the blank")
+
+
+def test_canvas_blank_helper() -> None:
+    assert jf.canvas_is_blank(None)
+    assert jf.canvas_is_blank(np.zeros((940, 1000, 3), dtype=np.uint8))
+    board = np.zeros((940, 1000, 3), dtype=np.uint8)
+    board[100:400, 100:400] = 200
+    assert not jf.canvas_is_blank(board)
+
+
+def test_odd_row_blank_canvas_returns_challenge_blank(monkeypatch, tmp_path) -> None:
+    info = {
+        "text": "Click the object that breaks the row pattern",
+        "canvases": [
+            {"r": {"x": 10, "y": 10, "w": 500, "h": 470}, "w": 1000, "h": 940},
+        ],
+    }
+    monkeypatch.setattr(jf, "OUT", tmp_path)
+    monkeypatch.setattr(jf, "log", lambda *_a, **_k: None)
+    monkeypatch.setattr(jf, "status", lambda **_k: None)
+    monkeypatch.setattr(jf.time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(jf, "attach_challenge2", lambda *_a, **_k: ("csid", info, "tid"))
+    monkeypatch.setattr(
+        jf, "capture_canvas",
+        lambda *_a, **_k: np.zeros((940, 1000, 3), dtype=np.uint8),
+    )
+    result = jf.run_odd_row_challenge(FakeCDP(), "sid", BOX)
+    assert result["ok"] is False
+    assert result["reason"] == "challenge_blank"
