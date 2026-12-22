@@ -1,0 +1,153 @@
+"""Read-only diagnostic for the hidden-desktop SmailPro page.
+
+Opens https://smailpro.com/temporary-email on a private hidden Windows
+desktop and prints page state, IndexedDB presence, console errors and failed
+network requests every 10 seconds.  Saves a screenshot to ``smailpro_probe.png``.
+Does not sign up for anything and does not touch credentials.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import time
+from pathlib import Path
+
+import requests
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+from steamgen.cdp import CDP  # noqa: E402
+from steamgen.netports import free_port  # noqa: E402
+from steamgen.win_desktop import find_edge, launch_on_hidden_desktop  # noqa: E402
+
+URL = "https://smailpro.com/temporary-email"
+
+STATE_JS = """(() => ({
+  url: location.href, title: document.title, vis: document.visibilityState,
+  ready: document.readyState, focus: document.hasFocus(),
+  text: (document.body.innerText || '').slice(0, 1500),
+  iframes: [...document.querySelectorAll('iframe')].map(f => ({
+    src: (f.src || '').slice(0, 180), title: f.title || '', srcdocLen: (f.srcdoc || '').length,
+  })),
+  turnstile: typeof turnstile !== 'undefined',
+  turnstileWidgets: document.querySelectorAll('.cf-turnstile, [name="cf-turnstile-response"]').length,
+  bodyLen: (document.body.innerText || '').length,
+  htmlLen: document.documentElement.outerHTML.length,
+}))()"""
+
+DB_JS = """(async () => {
+  try {
+    const dbs = await indexedDB.databases();
+    const out = { dbs: dbs.map(d => d.name) };
+    if (!dbs.some(d => d.name === 'EmailDatabase')) return JSON.stringify(out);
+    const db = await new Promise((res, rej) => {
+      const r = indexedDB.open('EmailDatabase');
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    if (!db.objectStoreNames.contains('emails')) { db.close(); return JSON.stringify(out); }
+    const rows = await new Promise((res, rej) => {
+      const r = db.transaction('emails').objectStore('emails').getAll();
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    db.close();
+    out.emails = rows.length;
+    out.sample = rows.slice(0, 2).map(x => ({ address: x.address, timestamp: x.timestamp, hasKey: !!x.key }));
+    return JSON.stringify(out);
+  } catch (e) { return JSON.stringify({ error: String(e) }); }
+})()"""
+
+
+def main() -> int:
+    browser = find_edge()
+    port = free_port()
+    profile = Path.home() / "smailpro-probe-profile"
+    flags = [
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-features=Translate,CalculateNativeWinOcclusion",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-background-timer-throttling",
+        "--window-size=1280,900",
+        "--window-position=0,0",
+        "--new-window",
+        URL,
+    ]
+    print("browser:", browser, flush=True)
+    proc = launch_on_hidden_desktop(browser, flags)
+    print("pid:", proc.pid, flush=True)
+    try:
+        target = None
+        for _ in range(120):
+            try:
+                targets = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=2).json()
+                pages = [t for t in targets if t.get("type") == "page"]
+                if pages:
+                    target = pages[0]
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.3)
+        print("target:", (target or {}).get("url"), flush=True)
+        if not target:
+            print("no page target", flush=True)
+            return 1
+        bs = CDP(target["webSocketDebuggerUrl"], timeout=20)
+        sid = bs.send("Target.attachToTarget", {"targetId": target["id"], "flatten": True})["sessionId"]
+        for method in ("Page.enable", "Runtime.enable", "Network.enable", "Log.enable"):
+            try:
+                bs.send(method, session_id=sid)
+            except Exception as exc:  # noqa: BLE001
+                print("enable failed:", method, exc, flush=True)
+        bs.send("Page.navigate", {"url": URL}, session_id=sid)
+
+        def ev(expr: str):
+            res = bs.send(
+                "Runtime.evaluate",
+                {"expression": expr, "returnByValue": True, "awaitPromise": True},
+                session_id=sid,
+            )
+            return res.get("result", {}).get("value")
+
+        seen = 0
+        for i in range(8):
+            time.sleep(10)
+            try:
+                print("STATE", i, json.dumps(ev(STATE_JS), ensure_ascii=False)[:2200], flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print("STATE error", i, exc, flush=True)
+            try:
+                print("DB", i, ev(DB_JS), flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print("DB error", i, exc, flush=True)
+            events = bs.events[seen:]
+            seen = len(bs.events)
+            for event in events:
+                method = event.get("method")
+                params = event.get("params", {})
+                if method in ("Runtime.exceptionThrown", "Log.entryAdded",
+                              "Runtime.consoleAPICalled", "Network.loadingFailed"):
+                    print("EVT", method, json.dumps(params, ensure_ascii=False)[:600], flush=True)
+                elif method == "Network.responseReceived":
+                    resp = params.get("response", {})
+                    if int(resp.get("status", 0) or 0) >= 400:
+                        print("HTTP", resp.get("status"), (resp.get("url") or "")[:220], flush=True)
+        try:
+            shot = bs.send("Page.captureScreenshot", {"format": "png"}, session_id=sid, timeout=15)
+            (ROOT / "smailpro_probe.png").write_bytes(base64.b64decode(shot["data"]))
+            print("screenshot saved", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print("screenshot failed:", exc, flush=True)
+        return 0
+    finally:
+        proc.terminate()
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

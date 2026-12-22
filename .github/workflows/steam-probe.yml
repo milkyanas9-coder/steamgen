@@ -1,0 +1,40 @@
+name: SmailPro probe (manual)
+
+# Read-only diagnostic: opens SmailPro on a hidden Windows desktop and prints
+# page state / console / network errors for ~80s.  Does not sign up for
+# anything and does not touch credentials.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install minimal dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install requests websockets
+      - name: Probe SmailPro
+        shell: pwsh
+        run: python scripts/live/smailpro_probe.py
+      - name: Upload probe screenshot
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: smailpro-probe-${{ github.run_id }}
+          path: smailpro_probe.png
+          if-no-files-found: ignore
+          retention-days: 1
