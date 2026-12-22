@@ -59,11 +59,21 @@ JOIN_CHALLENGE_EGRESS = 12
 
 
 def _is_captcha_egress_error(exc: object) -> bool:
-    """True when SmailPro's Turnstile reports a CAPTCHA failure/timeout."""
+    """True when SmailPro's Turnstile refuses/times out for this egress IP.
+
+    On flagged proxy exits the Turnstile either reports an explicit error
+    (``Error: CAPTCHA failed/timeout``) or silently keeps spinning, so no
+    address is ever auto-created.  Both outcomes should rotate the proxy.
+    """
     text = str(exc).lower()
     return any(
         marker in text
-        for marker in ("captcha failed", "captcha error", "captcha timeout")
+        for marker in (
+            "captcha failed",
+            "captcha error",
+            "captcha timeout",
+            "no smailpro address",
+        )
     )
 
 
@@ -488,6 +498,18 @@ def _run_once(args: argparse.Namespace) -> int:
                     print("submit refused for the current egress IP; proxy switch needed",
                           flush=True)
                     return EXIT_IP_REFUSED
+                verdict = _fresh_json(
+                    jf.current_out() / "submit_verdict.json", attempt_started
+                )
+                if verdict and verdict.get("success") == 101:
+                    # Steam: "Your response to the CAPTCHA appears to be
+                    # invalid. Please re-verify..." - a fresh challenge on the
+                    # same egress is retryable, not an IP refusal.
+                    print(
+                        "Steam rejected the CAPTCHA token (success=101); retrying",
+                        flush=True,
+                    )
+                    continue
                 print("submit was not accepted (see submit_verdict.json hint); stopping",
                       flush=True)
                 return 10

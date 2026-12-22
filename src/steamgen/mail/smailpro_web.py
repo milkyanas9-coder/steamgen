@@ -904,9 +904,9 @@ class SmailProWebInbox:
             # the invisible flow a few seconds first, then click once visible.
             now = time.monotonic()
             if (
-                clicks < 3
+                clicks < 5
                 and now - started >= 4.0
-                and now - last_click >= 10.0
+                and now - last_click >= 8.0
                 and now - last_probe >= 1.5
             ):
                 last_probe = now

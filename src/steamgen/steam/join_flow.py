@@ -2080,7 +2080,9 @@ def main(argv: list[str] | None = None) -> int:
         log(f"clicked checkbox at ({box['x'] + 31},{box['y'] + 38})")
 
         challenge = None
-        for i in range(40):
+        extra_clicks = 0
+        next_reclick = time.time() + 7.0
+        for i in range(48):
             time.sleep(0.5)
             if token_len(bs, sid) > 100:
                 tok, gid = read_token(bs, sid)
@@ -2094,6 +2096,22 @@ def main(argv: list[str] | None = None) -> int:
             if challenge:
                 log(f"challenge after {(i + 1) * 0.5:.1f}s: {json.dumps(challenge)}")
                 break
+            # Occasionally the first checkbox click lands before hCaptcha's
+            # challenge iframe is ready and nothing opens (the iframe sits at
+            # y=-9999).  Re-click the visible checkbox a couple of times
+            # before declaring "no challenge".
+            if (
+                extra_clicks < 2
+                and time.time() >= next_reclick
+                and any(
+                    280 <= f["w"] <= 330 and 60 <= f["h"] <= 95 and f["y"] >= 0
+                    for f in fs
+                )
+            ):
+                click(bs, sid, box["x"] + 31, box["y"] + 38)
+                extra_clicks += 1
+                next_reclick = time.time() + 7.0
+                log(f"re-clicked checkbox after {(i + 1) * 0.5:.1f}s without challenge")
         if not challenge:
             log("no challenge appeared; frames=" + json.dumps(frames(bs, sid)))
             status(phase="no_challenge")
