@@ -386,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("join returned 0 without an accepted submit; retrying", flush=True)
                 continue
             if rc == 10:
-                print("submit was not accepted (e.g. Steam error 84 / disposable); stopping",
+                print("submit was not accepted (see submit_verdict.json hint); stopping",
                       flush=True)
                 return 10
             if rc == 8:

@@ -25,6 +25,7 @@ TOKEN = "P1_" + "x" * 200
         (13, "invalid email"),
         (17, "disposable email"),
         (84, "k_EResultRateLimitExceeded"),
+        (105, "VPN/proxy"),
         (None, "no success field"),
         (999, "unrecognised"),
     ],
@@ -66,6 +67,21 @@ def test_error_84_submit_returns_ten(monkeypatch, tmp_path) -> None:
     assert verdict["success"] == 84
     assert "k_EResultRateLimitExceeded" in verdict["hint"]
     assert "cooldown unproven" in verdict["hint"]
+
+
+def test_error_105_submit_returns_ten(monkeypatch, tmp_path) -> None:
+    rc = _run(
+        monkeypatch, tmp_path,
+        {
+            "success": 105,
+            "details": "Please disconnect from VPNs or proxies and try again.",
+        },
+    )
+    assert rc == 10
+    verdict = json.loads((tmp_path / "submit_verdict.json").read_text("utf8"))
+    assert verdict["success"] == 105
+    assert "VPN/proxy" in verdict["hint"]
+    assert "disconnect from VPNs or proxies" in verdict["hint"]
 
 
 def test_disposable_email_is_reported(monkeypatch, tmp_path) -> None:

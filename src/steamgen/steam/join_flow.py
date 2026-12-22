@@ -771,6 +771,7 @@ STEAM_JOIN_RESULTS = {
     13: "invalid email address",
     17: "disposable email / provider not allowed on Steam",
     84: "Steam returned error 84 (EResult enum: k_EResultRateLimitExceeded; live response is a generic try-again error; scope/cooldown unproven)",
+    105: "Steam refused the submit: VPN/proxy or datacenter IP blocked (literal details: Please disconnect from VPNs or proxies and try again.)",
 }
 
 
