@@ -465,6 +465,7 @@ def _run_once(args: argparse.Namespace) -> int:
 
         accepted = resume
         accepted_rc = None
+        stalled_challenges = 0
         for attempt in range(1, (1 if resume else max(1, args.attempts)) + 1):
             if resume:
                 print("resume mode: skipping join submission", flush=True)
@@ -481,6 +482,17 @@ def _run_once(args: argparse.Namespace) -> int:
                 join_args.append("--http-submit")
             rc = jf.main(join_args)
             print(f"join rc={rc}", flush=True)
+            if rc != 3:
+                stalled_challenges = 0
+            else:
+                stalled_challenges += 1
+                if stalled_challenges >= 2:
+                    print(
+                        "hCaptcha did not open a challenge twice for this "
+                        "egress IP; proxy switch needed",
+                        flush=True,
+                    )
+                    return EXIT_IP_REFUSED
             if rc == 0:
                 # rc 0 with --submit is ambiguous only when the jigsaw path ends
                 # without a token; require a verdict file written by this attempt.
@@ -502,14 +514,16 @@ def _run_once(args: argparse.Namespace) -> int:
                     jf.current_out() / "submit_verdict.json", attempt_started
                 )
                 if verdict and verdict.get("success") == 101:
-                    # Steam: "Your response to the CAPTCHA appears to be
-                    # invalid. Please re-verify..." - a fresh challenge on the
-                    # same egress is retryable, not an IP refusal.
+                    # hCaptcha issued a token, but Steam's server-side check
+                    # rejected it ("CAPTCHA appears to be invalid").  On free
+                    # shared exits this tracks an exit-IP mismatch/flag, so
+                    # switch proxy instead of burning attempts on the same IP.
                     print(
-                        "Steam rejected the CAPTCHA token (success=101); retrying",
+                        "Steam rejected the CAPTCHA token (success=101) for "
+                        "this egress IP; proxy switch needed",
                         flush=True,
                     )
-                    continue
+                    return EXIT_IP_REFUSED
                 print("submit was not accepted (see submit_verdict.json hint); stopping",
                       flush=True)
                 return 10

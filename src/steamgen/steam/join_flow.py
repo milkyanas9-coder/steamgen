@@ -1471,21 +1471,28 @@ def run_odd_row_challenge(
             "h": rect["h"],
         }
         img = None
+        result: dict = {"ok": False, "reason": "no_capture", "points": []}
+        points: list = []
         for _attempt in range(20):
             img = capture_canvas(
                 bs, sid, csid, page, out_dir / f"p{pages + 1}.png"
             )
-            if img is not None and not canvas_is_blank(img):
+            if img is None or canvas_is_blank(img):
+                time.sleep(0.4)
+                continue
+            result = analyze_odd_row(
+                img, prompt, debug_path=out_dir / f"p{pages + 1}_vis.png"
+            )
+            points = result.get("points") or []
+            if points:
                 break
+            # A spinner / "Please try again." reload page is non-blank but is
+            # not a board; wait briefly for the real grid to paint.
             time.sleep(0.4)
         if img is None:
             return {"ok": False, "reason": "no_capture", "pages": pages}
         if canvas_is_blank(img):
             return {"ok": False, "reason": "challenge_blank", "pages": pages}
-        result = analyze_odd_row(
-            img, prompt, debug_path=out_dir / f"p{pages + 1}_vis.png"
-        )
-        points = result.get("points") or []
         detail = result.get("detail") or {}
         log(
             f"odd page {pages + 1}: prompt={prompt!r} "
