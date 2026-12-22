@@ -24,7 +24,7 @@ TOKEN = "P1_" + "x" * 200
         (1, "success"),
         (13, "invalid email"),
         (17, "disposable email"),
-        (84, "rate limited"),
+        (84, "k_EResultRateLimitExceeded"),
         (None, "no success field"),
         (999, "unrecognised"),
     ],
@@ -59,12 +59,13 @@ def test_accepted_submit_returns_zero(monkeypatch, tmp_path) -> None:
     assert verdict["hint"] == "success"
 
 
-def test_rate_limited_submit_returns_ten(monkeypatch, tmp_path) -> None:
+def test_error_84_submit_returns_ten(monkeypatch, tmp_path) -> None:
     rc = _run(monkeypatch, tmp_path, {"success": 84, "details": "try later"})
     assert rc == 10
     verdict = json.loads((tmp_path / "submit_verdict.json").read_text("utf8"))
     assert verdict["success"] == 84
-    assert "rate limited" in verdict["hint"]
+    assert "k_EResultRateLimitExceeded" in verdict["hint"]
+    assert "cooldown unproven" in verdict["hint"]
 
 
 def test_disposable_email_is_reported(monkeypatch, tmp_path) -> None:

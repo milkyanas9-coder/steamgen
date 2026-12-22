@@ -76,10 +76,15 @@ def test_dump_saves_dom_and_large_element_crops(tmp_path, monkeypatch) -> None:
     assert [entry["kind"] for entry in saved] == ["img"]
     assert saved[0]["path"] == "img_00.png"
     assert (tmp_path / "img_00.png").exists()
+    # Standard format "%.1f" in join_flow uses floats for the full frame shot.
+    assert fake.clips[0] == {
+        "x": 100.0, "y": 50.0, "width": 300.0, "height": 200.0, "scale": 1
+    }
+    assert (tmp_path / "frame_shot.png").exists()
     # The crop is shifted into page coordinates by the challenge box.
-    assert fake.clips == [
-        {"x": 110, "y": 70, "width": 100, "height": 80, "scale": 1}
-    ]
+    assert fake.clips[1] == {
+        "x": 110, "y": 70, "width": 100, "height": 80, "scale": 1
+    }
 
 
 def test_dump_ignores_non_challenge_targets(tmp_path, monkeypatch) -> None:

@@ -486,6 +486,13 @@ def looks_like_odd(text: str) -> bool:
     return prompt_axis(text or "") is not None
 
 
+def looks_like_letter_drag(text: str) -> bool:
+    """True for "Drag the letter to the place where it fits" boards."""
+    from steamgen.solvers.letter_drag import looks_like_letter_drag as _looks
+
+    return _looks(text or "")
+
+
 def supported_prompt(text: str) -> bool:
     """True when the 520x570 widget prompt has a wired solver."""
     low = (text or "").lower()
@@ -494,6 +501,7 @@ def supported_prompt(text: str) -> bool:
         or looks_like_jigsaw(low)
         or looks_like_count_grid(low)
         or looks_like_odd(low)
+        or looks_like_letter_drag(low)
     )
 
 
@@ -515,6 +523,8 @@ def classify_family(text: str, info: dict | None = None) -> str:
         return "count-grid"
     if looks_like_odd(low):
         return "odd-column" if "column" in low else "odd-row"
+    if looks_like_letter_drag(low):
+        return "letter-drag"
     if "overlap" in low:
         return "overlap"
     if "line up three" in low or "matching shapes" in low:
@@ -1535,7 +1545,156 @@ def run_odd_row_challenge(
             "prompts": prompts,
         }
 
-    token, gid = read_token(bs, sid)
+    if len(token) <= 100:
+        token, gid = read_token(bs, sid)
+    ok = len(token) > 100
+    return {
+        "ok": ok,
+        "reason": "" if ok else "no_token",
+        "token": token,
+        "gid": gid,
+        "pages": pages,
+        "prompts": prompts,
+        "token_ts": time.time(),
+    }
+
+
+def run_letter_drag_challenge(
+    bs: CDP, sid: str, box: dict, *, max_pages: int = 2
+) -> dict:
+    """Solve "Drag the letter to the place where it fits" boards.
+
+    The canvas carries a solid letter under a "+ Move" pill and several faint
+    hatched target letters; the solver matches the piece shape to its target.
+    Some variants mark the two points with blue/red crosshairs or use a
+    dark-blue board with a white letter/slot.  The answer registers when the
+    footer flips from Skip to Verify/Next, then Verify yields the token.
+    """
+    from steamgen.solvers.letter_drag import analyze_letter_drag
+
+    out_dir = current_out() / "letter_drag"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    token = ""
+    gid = ""
+    prompts: list[str] = []
+    pages = 0
+    while pages < max_pages:
+        matched = attach_challenge2(bs, box)
+        if not matched:
+            return {"ok": False, "reason": "no_target", "pages": pages}
+        csid, info, _tid = matched
+        rect = canvas_rect(info)
+        if rect is None:
+            return {"ok": False, "reason": "no_canvas", "pages": pages}
+        prompt = ((info.get("text") or "").split("\n") or [""])[0].strip()
+        if not looks_like_letter_drag(prompt):
+            return {
+                "ok": False, "reason": "unsupported_prompt",
+                "pages": pages, "prompt": prompt,
+            }
+        page = {
+            "x": box["x"] + rect["x"],
+            "y": box["y"] + rect["y"],
+            "w": rect["w"],
+            "h": rect["h"],
+        }
+        img = None
+        result: dict = {"ok": False, "reason": "no_capture"}
+        for attempt in range(8):
+            img = capture_canvas(
+                bs, sid, csid, page, out_dir / f"p{pages + 1}.png"
+            )
+            if img is not None:
+                result = analyze_letter_drag(
+                    img, debug_path=out_dir / f"p{pages + 1}_vis.png"
+                )
+                if result.get("ok"):
+                    break
+            time.sleep(0.35)
+        (out_dir / f"p{pages + 1}_plan.json").write_text(
+            json.dumps(result, indent=2, ensure_ascii=False), encoding="utf8"
+        )
+        log(
+            f"letter page {pages + 1}: prompt={prompt!r} "
+            f"ok={result.get('ok')} variant={result.get('variant')} "
+            f"start={result.get('start')} end={result.get('end')} "
+            f"conf={result.get('confidence')} reason={result.get('reason')!r}"
+        )
+        if not result.get("ok") or img is None:
+            return {
+                "ok": False,
+                "reason": result.get("reason") or "not_letter",
+                "pages": pages,
+                "prompt": prompt,
+                "detail": result,
+            }
+
+        scale = img.shape[1] / max(1, rect["w"])
+        sx = box["x"] + rect["x"] + float(result["start"][0]) / scale
+        sy = box["y"] + rect["y"] + float(result["start"][1]) / scale
+        ex = box["x"] + rect["x"] + float(result["end"][0]) / scale
+        ey = box["y"] + rect["y"] + float(result["end"][1]) / scale
+        path = bs.drag((sx, sy), (ex, ey), session_id=sid)
+        pages += 1
+        prompts.append(prompt)
+        log(
+            f"letter page {pages}: dragged ({sx:.1f},{sy:.1f}) -> "
+            f"({ex:.1f},{ey:.1f}) ({len(path)} pts)"
+        )
+
+        # Wait for the answer to register (Skip -> Verify/Next) or for the
+        # challenge to auto-submit and hand back a token.
+        action = None
+        prompt_changed = False
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            token, gid = read_token(bs, sid)
+            if len(token) > 100:
+                break
+            matched = attach_challenge2(bs, box)
+            if matched:
+                csid, info, _tid = matched
+                action = _footer_action(bs, csid, info)
+                if action:
+                    break
+                txt2 = ((info.get("text") or "").split("\n") or [""])[0].strip()
+                if txt2 and txt2 != prompt:
+                    prompt_changed = True
+                    break
+            time.sleep(0.25)
+        if len(token) > 100:
+            break
+        if prompt_changed:
+            time.sleep(0.4)
+            continue
+        if not action:
+            status(phase="letter_no_action", page=pages)
+            return {
+                "ok": False, "reason": "no_action", "pages": pages,
+                "prompts": prompts,
+            }
+        kind, btn_xy = action
+        click(bs, sid, box["x"] + btn_xy["x"], box["y"] + btn_xy["y"])
+        log(f"letter page {pages}: clicked {kind}")
+        token, gid = wait_token(bs, sid, 10.0)
+        if len(token) > 100:
+            break
+        matched = attach_challenge2(bs, box)
+        if matched:
+            txt2 = ((matched[1].get("text") or "").split("\n") or [""])[0].strip()
+            if txt2 and txt2 != prompt:
+                time.sleep(0.4)
+                continue
+        if kind == "next":
+            time.sleep(0.5)
+            continue
+        return {
+            "ok": False, "reason": "no_token", "pages": pages,
+            "prompts": prompts,
+        }
+
+    if len(token) <= 100:
+        token, gid = read_token(bs, sid)
     ok = len(token) > 100
     return {
         "ok": ok,
@@ -1870,6 +2029,36 @@ def main(argv: list[str] | None = None) -> int:
                     token_ts=result["token_ts"],
                     prompts=" | ".join(result["prompts"]) or prompt_text,
                     notes={"odd_row": True, "pages": result["pages"]},
+                    submit=args.submit, email=email, http_submit=args.http_submit,
+                )
+
+            if prompt_text and looks_like_letter_drag(prompt_text):
+                log(f"letter challenge: {prompt_text!r} box={json.dumps(challenge)}")
+                result = run_letter_drag_challenge(bs, sid, challenge)
+                status(
+                    phase="token" if result["ok"] else f"letter_{result.get('reason')}",
+                    gid=result.get("gid"),
+                    token_len=len(result.get("token") or ""),
+                    pages=result.get("pages"),
+                )
+                if not result["ok"]:
+                    log(f"letter solve failed: {result.get('reason')} detail={result.get('detail')}")
+                    try:
+                        slug = re.sub(
+                            r"[^a-z0-9]+", "_", prompt_text.lower()
+                        ).strip("_")[:40] or "letter"
+                        debug_dir = current_out() / "unsupported_debug" / f"{int(time.time())}_letter_{slug}"
+                        dump_challenge_visuals(bs, sid, challenge, debug_dir)
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"challenge dump failed: {exc!r}")
+                    return 7
+                log(f"letter solved: token len={len(result['token'])}")
+                return submit_or_save(
+                    bs, sid,
+                    token=result["token"], gid=result["gid"],
+                    token_ts=result["token_ts"],
+                    prompts=" | ".join(result["prompts"]) or prompt_text,
+                    notes={"letter_drag": True, "pages": result["pages"]},
                     submit=args.submit, email=email, http_submit=args.http_submit,
                 )
 

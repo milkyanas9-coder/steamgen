@@ -89,6 +89,55 @@ def test_count_prompt_helpers() -> None:
     assert not jf.supported_prompt("Select all images with musical instruments")
 
 
+def test_letter_drag_clicks_verify_after_drag(
+    count_env, monkeypatch, tmp_path
+) -> None:
+    import steamgen.solvers.letter_drag as ld
+
+    drags: list[tuple] = []
+    box = {"x": 122, "y": 209, "w": 520, "h": 570}
+    info = {
+        "text": "Drag the letter to the place where it fits",
+        "canvases": [
+            {"r": {"x": 10, "y": 10, "w": 500, "h": 470}, "w": 1000, "h": 940},
+        ],
+    }
+
+    class DragCDP:
+        def drag(self, start, end, **_k):  # noqa: ANN001
+            drags.append((round(start[0], 1), round(start[1], 1),
+                          round(end[0], 1), round(end[1], 1)))
+            return [(start[0], start[1]), (end[0], end[1])]
+
+    monkeypatch.setattr(jf, "OUT", tmp_path)
+    monkeypatch.setattr(jf, "attach_challenge2", lambda *_a, **_k: ("csid", info, "tid"))
+    monkeypatch.setattr(
+        jf, "capture_canvas",
+        lambda *_a, **_k: np.zeros((940, 1000, 3), dtype=np.uint8),
+    )
+    monkeypatch.setattr(
+        ld, "analyze_letter_drag",
+        lambda _img, **_k: {
+            "ok": True, "variant": "hatched",
+            "start": [200.0, 300.0], "end": [500.0, 600.0],
+            "confidence": 0.9,
+        },
+    )
+    monkeypatch.setattr(
+        jf, "challenge_button",
+        lambda *_a, **_k: {"label": "Verify", "x": 468, "y": 540, "w": 70, "h": 35},
+    )
+    monkeypatch.setattr(jf, "read_token", lambda *_a: ("", "gid"))
+    monkeypatch.setattr(jf, "wait_token", lambda *_a: ("P1_" + "x" * 200, "gid"))
+
+    result = jf.run_letter_drag_challenge(DragCDP(), "sid", box)
+    assert result["ok"] is True
+    assert result["pages"] == 1
+    assert drags == [(232.0, 369.0, 382.0, 519.0)]
+    # Verify footer is relative to the challenge box.
+    assert count_env[-1] == (122 + 468, 209 + 540)
+
+
 def test_odd_prompt_helpers() -> None:
     rows = (
         "Click the object that is different from its row",
@@ -106,5 +155,9 @@ def test_odd_prompt_helpers() -> None:
         assert jf.looks_like_odd(col)
         assert jf.supported_prompt(col)
         assert jf.classify_family(col) == "odd-column"
-    # Unknown drag families stay unsupported until a real solver exists.
-    assert not jf.supported_prompt("Drag the letter to the place where it fits")
+    # Letter-drag is a supported family with its own solver.
+    letter = "Drag the letter to the place where it fits"
+    assert jf.looks_like_letter_drag(letter)
+    assert jf.supported_prompt(letter)
+    assert jf.classify_family(letter) == "letter-drag"
+    assert not jf.supported_prompt("Drag the letters below to fill in the blank")
