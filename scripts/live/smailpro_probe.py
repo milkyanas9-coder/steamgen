@@ -203,9 +203,33 @@ def main() -> int:
                 except Exception as exc:  # noqa: BLE001
                     print("FRAME error", attempt, exc, flush=True)
             print("click done:", clicked, flush=True)
+        def snapshot_turnstile() -> None:
+            try:
+                snap = bs.send("DOMSnapshot.captureSnapshot",
+                               {"computedStyles": [], "includePaintOrder": False,
+                                "includeDOMRects": True}, session_id=sid, timeout=20)
+                strings = snap.get("strings", [])
+                s = lambda idx: strings[idx] if isinstance(idx, int) and 0 <= idx < len(strings) else str(idx)
+                for doc in snap.get("documents", []):
+                    nodes = doc.get("nodes", {})
+                    layouts = doc.get("layout", {})
+                    rect_by_node: dict[int, list] = {}
+                    bounds = layouts.get("bounds", [])
+                    for pos, node_idx in enumerate(layouts.get("nodeIndex", [])):
+                        rect_by_node[node_idx] = bounds[pos] if pos < len(bounds) else None
+                    for i, name_idx in enumerate(nodes.get("nodeName", [])):
+                        name = s(name_idx)
+                        attrs = [s(x) for x in (nodes.get("attributes", [])[i] if i < len(nodes.get("attributes", [])) else [])]
+                        joined = " ".join([name, *attrs])
+                        if any(k in joined.lower() for k in ("iframe", "turnstile", "challenge", "verify", "checkbox", "cf-turnstile")):
+                            print("SNAP", i, name, attrs[:16], "rect=", rect_by_node.get(i), flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print("SNAP error", exc, flush=True)
         intervals = max(1, seconds // 10)
         for i in range(intervals):
             time.sleep(seconds / intervals)
+            if i == 0:
+                snapshot_turnstile()
             try:
                 print("STATE", i, json.dumps(ev(STATE_JS), ensure_ascii=False)[:2200], flush=True)
             except Exception as exc:  # noqa: BLE001
