@@ -1,0 +1,288 @@
+"""SmailPro web automation: address parsing, DB entry choice, link polling."""
+
+from __future__ import annotations
+
+import json
+
+import steamgen.mail.smailpro_web as spw
+from steamgen.mail.smailpro_web import (
+    SmailProWebInbox,
+    parse_addresses,
+    select_email_entry,
+    steam_link_from_html,
+)
+
+
+def test_parse_addresses_skips_site_placeholder() -> None:
+    text = "random@gmail.com e.g., random@gmail.com-2 isobelhamilto.n7.093.4@gmail.com RANDOM@gmail.com"
+    assert parse_addresses(text) == ["isobelhamilto.n7.093.4@gmail.com"]
+
+
+def test_select_email_entry_prefers_newest_and_matches_address() -> None:
+    rows = [
+        {"address": "old@gmail.com", "timestamp": 10, "key": "k1"},
+        {"address": "new@gmail.com", "timestamp": 20, "key": "k2"},
+        {"address": "nokey@gmail.com", "timestamp": 30, "key": ""},
+    ]
+    picked = select_email_entry(rows)
+    assert picked and picked["address"] == "new@gmail.com"
+    assert select_email_entry(rows)["key"] == "k2"
+    assert select_email_entry(rows, "old@gmail.com")["key"] == "k1"
+    assert select_email_entry(rows, "missing@gmail.com") is None
+
+
+def test_steam_link_from_html_including_entities_and_redirect() -> None:
+    html = (
+        '<p>Verify</p><a href="https://store.steampowered.com/account/'
+        'newaccountverification?stoken=abc&amp;creationid=42">link</a>'
+    )
+    assert steam_link_from_html(html) == (
+        "https://store.steampowered.com/account/newaccountverification"
+        "?stoken=abc&creationid=42"
+    )
+    assert steam_link_from_html("<p>nothing here</p>") is None
+
+
+def test_wait_for_steam_link_opens_only_new_messages() -> None:
+    class FakeInbox(SmailProWebInbox):
+        def __init__(self) -> None:
+            super().__init__(log=lambda _m: None)
+            self.bodies: list[str] = []
+            self.polls = 0
+
+        def inbox_snapshot(self) -> dict:
+            self.polls += 1
+            msgs = [{"mid": "m1", "textFrom": "noise", "textSubject": "hello"}]
+            if self.polls >= 2:
+                msgs.append({"mid": "m2", "textFrom": "Steam", "textSubject": "Verify"})
+            return {"address": "a@gmail.com", "messages": msgs}
+
+        def _read_message_body(self, mid: str) -> str:
+            self.bodies.append(mid)
+            if mid == "m2":
+                return ('<a href="https://store.steampowered.com/account/'
+                        'newaccountverification?stoken=t&creationid=7">v</a>')
+            return "<p>no link</p>"
+
+    now = {"t": 0.0}
+    def sleep(s: float) -> None:
+        now["t"] += s
+
+    inbox = FakeInbox()
+    link, seen = inbox.wait_for_steam_link(
+        timeout=30, poll=5, sleep=sleep, clock=lambda: now["t"]
+    )
+    assert link == (
+        "https://store.steampowered.com/account/newaccountverification"
+        "?stoken=t&creationid=7"
+    )
+    assert [s["mid"] for s in seen] == ["m1", "m2"]
+    assert inbox.bodies == ["m1", "m2"]
+    assert inbox.polls == 2
+    assert now["t"] == 5
+
+
+def test_inbox_snapshot_http_uses_plain_http() -> None:
+    calls: list[tuple[str, str, dict]] = []
+
+    class Resp:
+        def __init__(self, payload: object, status: int = 200) -> None:
+            self._payload = payload
+            self.status_code = status
+            self.ok = status < 400
+            self.text = json.dumps(payload)
+
+        def json(self) -> object:
+            return self._payload
+
+    class Sess:
+        def post(self, url: str, **kwargs: object) -> Resp:
+            calls.append(("POST", url, kwargs))
+            return Resp([{"payload": "p1"}])
+
+        def get(self, url: str, **kwargs: object) -> Resp:
+            calls.append(("GET", url, kwargs))
+            return Resp({"messages": [{"mid": "m1", "textFrom": "Steam"}]})
+
+        def close(self) -> None:
+            pass
+
+    inbox = SmailProWebInbox(
+        address="a@gmail.com", timestamp=12, key="k", log=lambda _m: None
+    )
+    inbox._http_poll_session = lambda: Sess()  # type: ignore[method-assign]
+    snap = inbox.inbox_snapshot_http()
+    assert snap["messages"][0]["mid"] == "m1"
+    assert calls[0][1] == "https://smailpro.com/app/inbox"
+    assert calls[0][2]["json"] == [
+        {"address": "a@gmail.com", "timestamp": 12, "key": "k"}
+    ]
+    assert calls[1][1].startswith("https://api.sonjj.com/v1/temp_gmail/inbox")
+    assert calls[1][2]["params"] == {"payload": "p1"}
+
+
+def test_wait_for_steam_link_can_poll_over_http() -> None:
+    class FakeInbox(SmailProWebInbox):
+        def __init__(self) -> None:
+            super().__init__(log=lambda _m: None)
+            self.http_polls = 0
+
+        def inbox_snapshot_http(self) -> dict:
+            self.http_polls += 1
+            msgs = [{"mid": "m1"}]
+            if self.http_polls >= 2:
+                msgs.append({"mid": "m2", "textFrom": "Steam"})
+            return {"messages": msgs}
+
+        def inbox_snapshot(self) -> dict:
+            raise AssertionError("page snapshot should not be used in http mode")
+
+        def _read_message_body(self, mid: str) -> str:
+            if mid == "m1":
+                return "<p>no link</p>"
+            return (
+                '<a href="https://store.steampowered.com/account/'
+                'newaccountverification?stoken=t&creationid=8">v</a>'
+            )
+
+    now = {"t": 0.0}
+
+    def sleep(seconds: float) -> None:
+        now["t"] += seconds
+
+    inbox = FakeInbox()
+    link, seen = inbox.wait_for_steam_link(
+        timeout=30,
+        poll=5,
+        use_http_poll=True,
+        sleep=sleep,
+        clock=lambda: now["t"],
+    )
+    assert link is not None and "creationid=8" in link
+    assert inbox.http_polls == 2
+    assert [s["mid"] for s in seen] == ["m1", "m2"]
+    assert now["t"] == 5
+
+
+def test_wait_for_steam_link_timeout() -> None:
+    class EmptyInbox(SmailProWebInbox):
+        def __init__(self) -> None:
+            super().__init__(log=lambda _m: None)
+
+        def inbox_snapshot(self) -> dict:
+            return {"address": "a@gmail.com", "messages": []}
+
+    link, seen = SmailProWebInbox.wait_for_steam_link(
+        EmptyInbox(), timeout=0, clock=lambda: 0.0, sleep=lambda _s: None
+    )
+    assert link is None and seen == []
+
+
+def test_wait_for_steam_link_reconnects_after_snapshot_error() -> None:
+    class FlakyInbox(SmailProWebInbox):
+        def __init__(self) -> None:
+            super().__init__(log=lambda _m: None)
+            self.polls = 0
+            self.reconnects = 0
+
+        def inbox_snapshot(self) -> dict:
+            self.polls += 1
+            if self.polls == 1:
+                raise ConnectionError("keepalive ping timeout")
+            return {"address": "a@gmail.com",
+                    "messages": [{"mid": "m1", "textFrom": "Steam"}]}
+
+        def _read_message_body(self, mid: str) -> str:
+            return ('<a href="https://store.steampowered.com/account/'
+                    'newaccountverification?stoken=t&creationid=7">v</a>')
+
+        def _reconnect(self) -> bool:
+            self.reconnects += 1
+            return True
+
+    now = {"t": 0.0}
+
+    def sleep(s: float) -> None:
+        now["t"] += s
+
+    inbox = FlakyInbox()
+    link, seen = inbox.wait_for_steam_link(
+        timeout=30, poll=2, sleep=sleep, clock=lambda: now["t"]
+    )
+    assert link and "creationid=7" in link
+    assert inbox.reconnects == 1 and inbox.polls == 2
+    assert [s["mid"] for s in seen] == ["m1"]
+
+
+def test_wait_for_steam_link_retries_message_after_read_failure() -> None:
+    class RetryInbox(SmailProWebInbox):
+        def __init__(self) -> None:
+            super().__init__(log=lambda _m: None)
+            self.reads = 0
+
+        def inbox_snapshot(self) -> dict:
+            return {"address": "a@gmail.com",
+                    "messages": [{"mid": "m1", "textFrom": "Steam"}]}
+
+        def _read_message_body(self, mid: str) -> str:
+            self.reads += 1
+            if self.reads == 1:
+                raise RuntimeError("captcha timeout")
+            return ('<a href="https://store.steampowered.com/account/'
+                    'newaccountverification?stoken=t&creationid=9">v</a>')
+
+    now = {"t": 0.0}
+
+    def sleep(s: float) -> None:
+        now["t"] += s
+
+    inbox = RetryInbox()
+    link, seen = inbox.wait_for_steam_link(
+        timeout=30, poll=1, sleep=sleep, clock=lambda: now["t"]
+    )
+    assert link and "creationid=9" in link
+    assert inbox.reads == 2
+    assert len(seen) == 1
+
+
+def test_ledger_persists_and_dedupes_by_email(monkeypatch, tmp_path) -> None:
+    ledger = tmp_path / "mailboxes.json"
+    monkeypatch.setattr(spw, "LEDGER", ledger)
+
+    spw._save_ledger({"email": "a@gmail.com", "timestamp": 1, "key": "k1"})
+    spw._save_ledger({"email": "b@gmail.com", "timestamp": 2, "key": "k2"})
+    spw._save_ledger({"email": "a@gmail.com", "timestamp": 1, "key": "k1-new"})
+
+    import json
+    rows = json.loads(ledger.read_text(encoding="utf8"))
+    assert [r["email"] for r in rows] == ["b@gmail.com", "a@gmail.com"]
+    assert next(r for r in rows if r["email"] == "a@gmail.com")["key"] == "k1-new"
+
+
+def test_ledger_concurrent_writes_keep_all_rows(monkeypatch, tmp_path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    ledger = tmp_path / "mailboxes.json"
+    monkeypatch.setattr(spw, "LEDGER", ledger)
+
+    def save(i: int) -> None:
+        spw._save_ledger({"email": f"u{i}@gmail.com", "timestamp": i, "key": f"k{i}"})
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(save, range(24)))
+
+    rows = json.loads(ledger.read_text(encoding="utf8"))
+    assert len(rows) == 24
+    assert {r["email"] for r in rows} == {f"u{i}@gmail.com" for i in range(24)}
+
+
+def test_free_port_is_unique_across_parallel_callers() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from steamgen.netports import free_port, release_port
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        ports = list(pool.map(lambda _i: free_port(), range(16)))
+    assert len(set(ports)) == 16
+    for port in ports:
+        release_port(port)

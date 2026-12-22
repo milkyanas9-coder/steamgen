@@ -105,11 +105,17 @@ class CDP:
     """One WebSocket connection to a single CDP target."""
 
     def __init__(self, ws_url: str, timeout: float = 15.0) -> None:
+        # Disable client-side keepalive pings: the sync client only services
+        # them while recv() is running, so an idle CDP connection (e.g. while
+        # waiting on another browser) would self-close with "keepalive ping
+        # timeout".  CDP itself does not require pings.
         self.ws = _ws_connect(
             ws_url,
             open_timeout=timeout,
             close_timeout=5,
             max_size=64 * 1024 * 1024,
+            ping_interval=None,
+            ping_timeout=None,
         )
         self.next_id = 1
         self.events: list[dict[str, Any]] = []

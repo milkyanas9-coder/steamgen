@@ -92,3 +92,33 @@ def test_stale_token_is_not_submitted(monkeypatch, tmp_path) -> None:
         prompts="jigsaw", notes={}, submit=True,
     )
     assert rc == 8
+
+
+def test_http_submit_path_uses_http_function(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(jf, "OUT", tmp_path)
+    monkeypatch.setattr(jf, "log", lambda *_a, **_k: None)
+    monkeypatch.setattr(jf, "status", lambda **_k: None)
+    monkeypatch.setattr(jf, "save_token", lambda *_a, **_k: None)
+    monkeypatch.setattr(jf, "read_token", lambda *_a: (TOKEN, "gid-1"))
+    called: list[dict] = []
+
+    def fake_http(*_a, **kwargs):
+        called.append(kwargs)
+        return {
+            "mode": "http",
+            "status": 200,
+            "body": json.dumps({"success": 1, "sessionid": "s1"}),
+        }
+
+    monkeypatch.setattr(jf, "submit_join_http", fake_http)
+    monkeypatch.setattr(jf, "submit_join", lambda *_a: pytest.fail("must not click"))
+    rc = jf.submit_or_save(
+        object(), "sid",
+        token=TOKEN, gid="gid-1", token_ts=time.time(),
+        prompts="jigsaw", notes={}, submit=True, email="a@b.com",
+        http_submit=True,
+    )
+    assert rc == 0
+    assert called and called[0]["token"] == TOKEN
+    assert called[0]["gid"] == "gid-1"
+    assert called[0]["email"] == "a@b.com"

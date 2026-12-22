@@ -79,7 +79,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--names", required=True, help="comma-separated account-name candidates")
     ap.add_argument("--password", default=None)
+    ap.add_argument("--cdp-url", default=None,
+                    help="browser CDP endpoint (default Steam CEF on 127.0.0.1:8080)")
     args = ap.parse_args(argv)
+    cdp_url = (args.cdp_url or CDP_URL).rstrip("/")
 
     out = Path(args.run_dir)
     if not out.is_absolute():
@@ -88,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     names = [n.strip() for n in args.names.split(",") if n.strip()]
     password = args.password or gen_password()
 
-    v = requests.get(f"{CDP_URL}/json/version", timeout=10).json()
+    v = requests.get(f"{cdp_url}/json/version", timeout=10).json()
     bs = CDP(v["webSocketDebuggerUrl"])
     try:
         tg = next(
@@ -206,12 +209,24 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"error": "create button missing/disabled", "btn": btn}))
             return 6
         click(bs, sid, btn["x"] + btn["w"] / 2, btn["y"] + btn["h"] / 2)
+        clicked_at = time.time()
+        js_fallback = False
 
         body = None
         status = None
         request_id = None
         deadline = time.time() + 45
         while time.time() < deadline:
+            if (not request_id and not js_fallback
+                    and time.time() - clicked_at > 8.0):
+                # Hidden/occluded CEF windows drop synthesized mouse input but
+                # still run the page's own submit handler.
+                try:
+                    ev(bs, sid, "document.querySelector('#createAccountButton').click(); 1")
+                except Exception:  # noqa: BLE001
+                    pass
+                js_fallback = True
+                print("mouse click not seen; used DOM click fallback", flush=True)
             for e in list(bs.events):
                 if e.get("method") == "Network.responseReceived":
                     resp = e.get("params", {}).get("response", {})
@@ -261,12 +276,13 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         try:
-            shot = bs.send("Page.captureScreenshot", {"format": "png"}, session_id=sid, timeout=20.0)
+            shot = bs.send("Page.captureScreenshot", {"format": "png"}, session_id=sid, timeout=8.0)
             (out / "account_created.png").write_bytes(base64.b64decode(shot["data"]))
         except Exception as exc:  # noqa: BLE001
             print("screenshot failed:", exc)
 
-        ok = bool(parsed_scrubbed.get("bSuccess"))
+        page_text = (page_state.get("text") or "")
+        ok = bool(parsed_scrubbed.get("bSuccess")) or "New Account Created Successfully" in page_text
         if ok:
             creds = {
                 "email": args.email,

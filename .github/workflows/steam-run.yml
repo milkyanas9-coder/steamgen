@@ -1,0 +1,100 @@
+name: Steam account run (manual)
+
+# Runs the hidden-desktop Steam signup pipeline on a GitHub-hosted Windows
+# runner.  The runner is ephemeral and has no GPU; SAM segmentation is skipped
+# on CPU (the solver falls back to detector/window proposals).  Weights are
+# downloaded from their public upstream URLs.  No credentials are committed or
+# uploaded as artifacts - account credentials stay in the runner workspace.
+
+on:
+  workflow_dispatch:
+    inputs:
+      hybrid:
+        description: "Use hybrid hidden-browser + plain-HTTP flow"
+        type: boolean
+        default: true
+      names:
+        description: "Optional comma-separated account-name candidates (empty = generated)"
+        type: string
+        default: ""
+      mail_timeout:
+        description: "Seconds to wait for the Steam verification mail"
+        type: string
+        default: "300"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: steam-run-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  steam-run:
+    name: Steam account run (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install Python dependencies (CPU)
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e . requests
+          python -c "import torch, cv2, websockets, requests, open_clip; print('torch', torch.__version__, 'cv2', cv2.__version__)"
+
+      - name: Fetch public model weights
+        shell: pwsh
+        run: |
+          $ProgressPreference = "SilentlyContinue"
+          New-Item -ItemType Directory -Force -Path weights | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8s-worldv2.pt" -OutFile "weights/yolov8s-worldv2.pt"
+          Invoke-WebRequest -Uri "https://github.com/ultralytics/assets/releases/download/v8.3.0/FastSAM-s.pt" -OutFile "weights/FastSAM-s.pt"
+          Get-ChildItem weights | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Warm CLIP cache
+        shell: pwsh
+        run: |
+          python -c "from steamgen.models.clip_backbone import load_clip; m, _, _ = load_clip(); print('clip loaded')"
+
+      - name: Check hidden-desktop browser
+        shell: pwsh
+        run: |
+          python -c "from steamgen.win_desktop import find_edge; print('browser:', find_edge())"
+
+      - name: Run Steam account generator
+        shell: pwsh
+        run: |
+          $names = "${{ inputs.names }}".Trim()
+          if (-not $names) {
+            $names = "stmgrun${{ github.run_number }}a,stmgrun${{ github.run_number }}b,stmgrun${{ github.run_number }}c"
+          }
+          $generatorArgs = @(
+            "scripts/live/account_via_smailpro.py",
+            "--label", "gh_run_${{ github.run_number }}",
+            "--names", $names,
+            "--timeout", "${{ inputs.mail_timeout }}",
+            "--poll", "5"
+          )
+          if ("${{ inputs.hybrid }}" -eq "true") {
+            $generatorArgs += "--hybrid"
+          }
+          Write-Host "Running: python $($generatorArgs -join ' ')"
+          python @generatorArgs
+          $rc = $LASTEXITCODE
+          Write-Host "generator exit code: $rc"
+          exit $rc

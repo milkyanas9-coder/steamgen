@@ -27,6 +27,7 @@ import json
 import os
 import sys
 import time
+from contextvars import ContextVar
 from ctypes import wintypes
 from pathlib import Path
 
@@ -38,6 +39,7 @@ from steamgen.cdp import CDP
 from steamgen.mail.duck import DuckAliasError
 from steamgen.paths import ROOT
 from steamgen.solvers.puzzle_drag import solve_jigsaw
+from steamgen.steam import http_signup
 
 OUT = ROOT / "artifacts" / "runs" / "steam_client_probe"
 BROWSER = "http://127.0.0.1:8080"
@@ -46,24 +48,73 @@ STATUS = OUT / "auto_status.json"
 LOG = OUT / "auto_solver.log"
 TOKEN_FILE = OUT / "last_token.json"
 
+# Parallel batch runs share this module inside one process.  Each account gets
+# its own probe/output directory through this context variable so status,
+# token, screenshots and submit_verdict.json never collide.  Direct runs leave
+# it unset and keep using the historical ``steam_client_probe`` path.
+_RUN_OUT: ContextVar[Path | None] = ContextVar("steamgen_join_run_out", default=None)
+# The hybrid HTTP submit stores its requests.Session here so the same Steam
+# cookies can be reused for verification/completesignup after jf.main returns.
+# ContextVar keeps parallel batch worker threads isolated.
+_HTTP_SESSION: ContextVar[requests.Session | None] = ContextVar(
+    "steamgen_join_http_session", default=None
+)
+
+
+def set_run_out(path: str | Path | None):
+    """Set the current thread/context probe output dir; returns a reset token."""
+    return _RUN_OUT.set(Path(path) if path is not None else None)
+
+
+def reset_run_out(token) -> None:
+    _RUN_OUT.reset(token)
+
+
+def current_out() -> Path:
+    active = _RUN_OUT.get()
+    return active if active is not None else OUT
+
+
+def current_http_session() -> requests.Session | None:
+    """Steam HTTP session created by the most recent hybrid join submit."""
+    return _HTTP_SESSION.get()
+
+
+def _run_file(default: Path) -> Path:
+    active = _RUN_OUT.get()
+    return active / default.name if active is not None else default
+
+
 from steamgen.solvers.strings import ClipStrings
 
 
 def log(msg: str) -> None:
+    out = current_out()
+    out.mkdir(parents=True, exist_ok=True)
     line = f"[{time.strftime('%H:%M:%S')}] {msg}"
     print(line, flush=True)
-    with LOG.open("a", encoding="utf8") as fh:
+    log_path = _run_file(LOG)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf8") as fh:
         fh.write(line + "\n")
 
 
 def status(**kw) -> None:
+    out = current_out()
+    out.mkdir(parents=True, exist_ok=True)
+    status_path = _run_file(STATUS)
+    status_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        prev = json.loads(STATUS.read_text(encoding="utf8")) if STATUS.exists() else {}
+        prev = (
+            json.loads(status_path.read_text(encoding="utf8"))
+            if status_path.exists()
+            else {}
+        )
     except Exception:  # noqa: BLE001
         prev = {}
     prev.update(kw)
     prev["ts"] = time.time()
-    STATUS.write_text(json.dumps(prev, indent=2), encoding="utf8")
+    status_path.write_text(json.dumps(prev, indent=2), encoding="utf8")
 
 
 def ev(bs: CDP, sid: str, expr: str):
@@ -192,7 +243,9 @@ def save_token(
     }
     if extra:
         payload.update(extra)
-    TOKEN_FILE.write_text(json.dumps(payload, indent=2), encoding="utf8")
+    token_path = _run_file(TOKEN_FILE)
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    token_path.write_text(json.dumps(payload, indent=2), encoding="utf8")
     log(f"TOKEN_READY len={len(token)} gid={gid}")
 
 
@@ -247,13 +300,16 @@ def reload_and_fill(bs: CDP, sid: str, email: str | None = None) -> dict:
             sid,
             "({ready:document.readyState,w:innerWidth,h:innerHeight,"
             "v:document.visibilityState,"
+            "email:!!document.querySelector('#email'),"
+            "init:((document.querySelector('#init_id')||{}).value||''),"
             "gid:(document.querySelector('#captchagid')||{}).value,"
             "text:(document.body&&document.body.innerText||'').slice(0,90)})",
         )
         if (
             state
-            and state.get("ready") == "complete"
-            and "CREATE YOUR ACCOUNT" in (state.get("text") or "").upper()
+            and state.get("ready") in ("interactive", "complete")
+            and state.get("email")
+            and state.get("init")
         ):
             break
     log(f"loaded {json.dumps(state)}")
@@ -524,7 +580,7 @@ def run_jigsaw_challenge(
     the candidate pieces are located, and the chosen start/drop points are
     reported.  With ``allow_drag`` a single trusted CDP drag moves the piece.
     """
-    out_dir = OUT / "jigsaw"
+    out_dir = current_out() / "jigsaw"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     matched = None
@@ -714,8 +770,10 @@ def submit_or_save(
     notes: dict,
     submit: bool,
     email: str = "",
+    http_submit: bool = False,
 ) -> int:
     """Persist a fresh token, then optionally submit it (single attempt)."""
+    out = current_out()
     age = time.time() - token_ts
     save_token(token, gid, prompts, [], {**notes, "age_s": round(age, 2),
                                         "email": email})
@@ -731,8 +789,11 @@ def submit_or_save(
         )
         status(phase="stale_token", age_s=round(age, 2))
         return 8
-    sub = submit_join(bs, sid)
-    (OUT / "submit_result.json").write_text(
+    if http_submit:
+        sub = submit_join_http(bs, sid, token=token, gid=gid, email=email)
+    else:
+        sub = submit_join(bs, sid)
+    (out / "submit_result.json").write_text(
         json.dumps(sub, indent=2, ensure_ascii=False), encoding="utf8"
     )
     log("submit response: " + json.dumps(sub)[:1200])
@@ -743,7 +804,7 @@ def submit_or_save(
     success = body.get("success")
     hint = steam_result_hint(success)
     status(phase="submitted", success=success, submit_status=sub.get("status"))
-    (OUT / "submit_verdict.json").write_text(
+    (out / "submit_verdict.json").write_text(
         json.dumps(
             {"success": success, "hint": hint, "email": email,
              "sessionid": body.get("sessionid"), "details": body.get("details")},
@@ -812,7 +873,8 @@ def solve_point_page(
     bs: CDP, sid: str, box: dict, tag: str, *, classify: ClipStrings | None = None
 ) -> dict:
     """Capture, solve and click one point page.  Returns picks + screenshot."""
-    frame = shot_box(bs, sid, box, OUT / f"point_{tag}.png")
+    out = current_out()
+    frame = shot_box(bs, sid, box, out / f"point_{tag}.png")
     if frame is None:
         return {"stage": "no_shot"}
     # Prompt comes from the iframe DOM, not OCR.
@@ -831,7 +893,7 @@ def solve_point_page(
         frame,
         prompt,
         (20, 145, 480, 320) if box["w"] >= 500 else None,
-        debug_path=OUT / f"point_{tag}_vis.png",
+        debug_path=out / f"point_{tag}_vis.png",
     )
     picks = res.get("picks", [])
     log(
@@ -936,6 +998,59 @@ def submit_join(bs: CDP, sid: str) -> dict:
         "request_id": request_id,
     }
 
+
+
+def submit_join_http(bs: CDP, sid: str, *, token: str, gid: str, email: str) -> dict:
+    """Submit the join form with requests using browser cookies + solved token.
+
+    The browser is still the source of the hCaptcha token and Steam cookies;
+    only the final POST is moved to plain HTTP so the same session can be
+    reused for e-mail verification and account creation without browser
+    navigation/click round-trips.
+    """
+    fields = ev(
+        bs,
+        sid,
+        r"""(() => {
+          const v = id => ((document.getElementById(id) || {}).value || '');
+          return {email: v('email'), init_id: v('init_id'),
+                  captchagid: v('captchagid'), lt: v('lt'), guest: v('guest'),
+                  sessionid: (typeof g_sessionID !== 'undefined' ? g_sessionID : '')};
+        })()""",
+    ) or {}
+    ua = ev(bs, sid, "navigator.userAgent || ''") or ""
+    langs = ev(bs, sid, "navigator.languages || [navigator.language || 'en-US']") or []
+    if isinstance(langs, str):
+        langs = [langs]
+    try:
+        raw_cookies = (bs.send("Storage.getCookies", {}) or {}).get("cookies") or []
+    except Exception:  # noqa: BLE001 - fall back to page-scoped cookie read
+        raw_cookies = (
+            bs.send(
+                "Network.getCookies",
+                {"urls": [http_signup.JOIN_URL]},
+                session_id=sid,
+            )
+            or {}
+        ).get("cookies") or []
+    session = http_signup.session_from_browser_cookies(
+        raw_cookies, user_agent=ua, languages=list(langs)
+    )
+    _HTTP_SESSION.set(session)
+    sub = http_signup.submit_ajaxverifyemail(
+        session,
+        email=email or str(fields.get("email") or ""),
+        token=token,
+        gid=gid or str(fields.get("captchagid") or ""),
+        init_id=str(fields.get("init_id") or ""),
+        guest=fields.get("guest") or 0,
+    )
+    sub["fields"] = {
+        k: fields.get(k) for k in ("init_id", "guest", "lt", "sessionid")
+    }
+    sub["cookies"] = len(session.cookies)
+    log(f"http submit via requests: cookies={len(session.cookies)} gid={gid!r}")
+    return sub
 
 
 DUMP_CHALLENGE_JS = r"""(() => {
@@ -1125,7 +1240,11 @@ def strip_diff(a: np.ndarray, b: np.ndarray, rect: tuple[int, int, int, int] = (
 def warm_point_solver() -> None:
     from steamgen.solvers.point import analyze_point_board
 
-    board = cv2.imread(str(OUT / "live_520.png"))
+    out = current_out()
+    board = cv2.imread(str(out / "live_520.png"))
+    if board is None:
+        legacy = ROOT / "artifacts" / "runs" / "steam_client_probe" / "live_520.png"
+        board = cv2.imread(str(legacy))
     if board is None:
         log("point warmup board missing")
         return
@@ -1148,7 +1267,7 @@ def run_count_challenge(bs: CDP, sid: str, box: dict, max_pages: int = 2) -> dic
     """
     from steamgen.solvers.countgrid import solve_count_grid
 
-    out_dir = OUT / "countgrid"
+    out_dir = current_out() / "countgrid"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     token = ""
@@ -1285,7 +1404,7 @@ def run_point_challenge(bs: CDP, sid: str, box: dict, max_pages: int = 3) -> dic
                 time.sleep(0.4)
                 continue
             try:
-                new = shot_box(bs, sid, box, OUT / f"point_p{pages}_after.png")
+                new = shot_box(bs, sid, box, current_out() / f"point_p{pages}_after.png")
             except Exception:  # noqa: BLE001
                 new = None
             if new is not None and float(new.std()) > 8 and strip_diff(frame, new) > 8:
@@ -1319,8 +1438,20 @@ def run_point_challenge(bs: CDP, sid: str, box: dict, max_pages: int = 3) -> dic
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--cdp-url",
+        default=None,
+        help="browser CDP endpoint (default 127.0.0.1:8080 Steam CEF; "
+        "point this at an isolated browser, e.g. a hidden-desktop profile)",
+    )
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--submit", action="store_true", help="submit the join form after solving")
+    ap.add_argument(
+        "--http-submit",
+        action="store_true",
+        help="with --submit, POST ajaxverifyemail via requests using the "
+             "browser's cookies and solved token (hybrid mode)",
+    )
     ap.add_argument(
         "--allow-drag",
         action="store_true",
@@ -1345,13 +1476,14 @@ def main(argv: list[str] | None = None) -> int:
         help="use the built-in EMAIL even when DDG_EMAIL_TOKEN is set",
     )
     args = ap.parse_args(argv)
+    browser = (args.cdp_url or BROWSER).rstrip("/")
 
     classifier = ClipStrings()
     log(f"CLIP ready on {classifier.device}")
 
     if args.self_test:
         ims = [
-            cv2.imread(str(OUT / "instr_tiles" / f"tile_{i:02d}.png"))
+            cv2.imread(str(current_out() / "instr_tiles" / f"tile_{i:02d}.png"))
             for i in range(1, 10)
         ]
         probs = classifier.probabilities(ims)
@@ -1384,12 +1516,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     status(email=email, duck_alias=duck_alias)
 
-    if not ensure_window_visible():
-        return 2
+    if browser == "http://127.0.0.1:8080":
+        if not ensure_window_visible():
+            return 2
     time.sleep(0.4)
     warm_point_solver()
 
-    version = requests.get(f"{BROWSER}/json/version", timeout=10).json()
+    version = requests.get(f"{browser}/json/version", timeout=10).json()
     bs = CDP(version["webSocketDebuggerUrl"])
     try:
         sid = attach_join(bs)
@@ -1400,7 +1533,7 @@ def main(argv: list[str] | None = None) -> int:
             return submit_or_save(
                 bs, sid, token=tok, gid=gid, token_ts=time.time(),
                 prompts="auto-after-load", notes={"auto_pass": True},
-                submit=args.submit, email=email,
+                submit=args.submit, email=email, http_submit=args.http_submit,
             )
         status(phase="checkbox")
         click(bs, sid, box["x"] + 31, box["y"] + 38)
@@ -1415,7 +1548,7 @@ def main(argv: list[str] | None = None) -> int:
                 return submit_or_save(
                     bs, sid, token=tok, gid=gid, token_ts=time.time(),
                     prompts="auto-pass", notes={"auto_pass": True},
-                    submit=args.submit, email=email,
+                    submit=args.submit, email=email, http_submit=args.http_submit,
                 )
             challenge, fs = challenge_box(bs, sid)
             if challenge:
@@ -1479,7 +1612,7 @@ def main(argv: list[str] | None = None) -> int:
                     log(f"jigsaw failed: {result.get('reason')}")
                     try:
                         dump_challenge_visuals(
-                            bs, sid, challenge, OUT / "unsupported_debug"
+                            bs, sid, challenge, current_out() / "unsupported_debug"
                         )
                     except Exception as exc:  # noqa: BLE001
                         log(f"challenge dump failed: {exc!r}")
@@ -1497,7 +1630,7 @@ def main(argv: list[str] | None = None) -> int:
                     token=result["token"], gid=result["gid"],
                     token_ts=time.time(), prompts=prompt_text,
                     notes={"jigsaw": True, "plan": result.get("plan")},
-                    submit=args.submit, email=email,
+                    submit=args.submit, email=email, http_submit=args.http_submit,
                 )
 
             if prompt_text and looks_like_count_grid(prompt_text):
@@ -1513,7 +1646,7 @@ def main(argv: list[str] | None = None) -> int:
                     log(f"count solve failed: {result.get('reason')}")
                     try:
                         dump_challenge_visuals(
-                            bs, sid, challenge, OUT / "unsupported_debug"
+                            bs, sid, challenge, current_out() / "unsupported_debug"
                         )
                     except Exception as exc:  # noqa: BLE001
                         log(f"challenge dump failed: {exc!r}")
@@ -1525,14 +1658,14 @@ def main(argv: list[str] | None = None) -> int:
                     token_ts=result["token_ts"],
                     prompts=" | ".join(result["prompts"]) or prompt_text,
                     notes={"count_grid": True, "pages": result["pages"]},
-                    submit=args.submit, email=email,
+                    submit=args.submit, email=email, http_submit=args.http_submit,
                 )
 
             if not prompt_text:
-                shot = shot_box(bs, sid, challenge, OUT / "point_no_prompt.png")
+                shot = shot_box(bs, sid, challenge, current_out() / "point_no_prompt.png")
                 try:
                     dump_challenge_visuals(
-                        bs, sid, challenge, OUT / "unsupported_debug"
+                        bs, sid, challenge, current_out() / "unsupported_debug"
                     )
                 except Exception as exc:  # noqa: BLE001
                     log(f"challenge dump failed: {exc!r}")
@@ -1558,7 +1691,7 @@ def main(argv: list[str] | None = None) -> int:
                 token=token, gid=gid, token_ts=result["token_ts"],
                 prompts=" | ".join(result["prompts"]),
                 notes={"point": True, "pages": result["pages"]},
-                submit=args.submit, email=email,
+                submit=args.submit, email=email, http_submit=args.http_submit,
             )
 
         # ---- 3x3 grid boards (instruments) -----------------------------
@@ -1572,7 +1705,7 @@ def main(argv: list[str] | None = None) -> int:
         if not matched:
             log("no matching challenge target")
             try:
-                dump_challenge_visuals(bs, sid, challenge, OUT / "unsupported_debug")
+                dump_challenge_visuals(bs, sid, challenge, current_out() / "unsupported_debug")
             except Exception as exc:  # noqa: BLE001
                 log(f"challenge dump failed: {exc!r}")
             status(phase="no_target")
@@ -1585,7 +1718,7 @@ def main(argv: list[str] | None = None) -> int:
         if "instrument" not in prompt_l or "string" not in prompt_l:
             status(phase="unsupported", prompt=prompt)
             try:
-                dump_challenge_visuals(bs, sid, challenge, OUT / "unsupported_debug")
+                dump_challenge_visuals(bs, sid, challenge, current_out() / "unsupported_debug")
             except Exception as exc:  # noqa: BLE001
                 log(f"challenge dump failed: {exc!r}")
             try:
@@ -1603,7 +1736,7 @@ def main(argv: list[str] | None = None) -> int:
                     },
                     session_id=sid,
                 )
-                (OUT / "unsupported_challenge.png").write_bytes(
+                (current_out() / "unsupported_challenge.png").write_bytes(
                     base64.b64decode(shot["data"])
                 )
             except Exception as exc:  # noqa: BLE001
@@ -1623,7 +1756,7 @@ def main(argv: list[str] | None = None) -> int:
                 break
             time.sleep(0.7)
 
-        save_montage(crops, OUT / "solver_tiles.png")
+        save_montage(crops, current_out() / "solver_tiles.png")
         probs = classifier.probabilities(crops)
         masses = classifier.masses(probs)
         scores = classifier.scores(probs)
