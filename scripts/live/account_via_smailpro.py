@@ -35,6 +35,7 @@ import requests
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts" / "live"))
+from steamgen import netproxy  # noqa: E402
 from steamgen.cdp import CDP  # noqa: E402
 from steamgen.jsonstore import update_json_list  # noqa: E402
 from steamgen.mail import smailpro as sp  # noqa: E402
@@ -57,6 +58,31 @@ LEDGER = ROOT / "artifacts" / "emails" / "smailpro_accounts.json"
 
 def _free_port() -> int:
     return free_port()
+
+
+class _RedactingStream:
+    """Keep proxy credentials out of public logs even in tracebacks."""
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        return self._stream.write(netproxy.redact(text))
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
+def _install_redacting_streams() -> None:
+    if not netproxy.proxy_url():
+        return
+    if not isinstance(sys.stdout, _RedactingStream):
+        sys.stdout = _RedactingStream(sys.stdout)
+    if not isinstance(sys.stderr, _RedactingStream):
+        sys.stderr = _RedactingStream(sys.stderr)
 
 
 class IsolatedBrowser:
@@ -86,6 +112,7 @@ class IsolatedBrowser:
             "--disable-background-timer-throttling",
             "--window-size=1280,1000",
             "--window-position=0,0",
+            *netproxy.browser_proxy_args(),
             "--new-window",
             self.url,
         ]
@@ -253,6 +280,11 @@ def main(argv: list[str] | None = None) -> int:
              "account over plain HTTP with the browser's cookies + token",
     )
     args = ap.parse_args(argv)
+    try:
+        _install_redacting_streams()
+    except ValueError as exc:
+        print(f"proxy config error: {exc}", file=sys.stderr)
+        return 2
 
     inbox: SmailProWebInbox | None = None
     key: str | None = None

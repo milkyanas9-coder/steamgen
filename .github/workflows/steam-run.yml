@@ -25,10 +25,14 @@ on:
         description: "Max join/hCaptcha attempts before giving up"
         type: string
         default: "3"
-      warp:
-        description: "Route signup traffic through free Cloudflare WARP before running"
+      proxy:
+        description: "Route signup traffic through the HTTPS egress proxy in the SIGNUP_PROXY_URL secret"
         type: boolean
         default: true
+      warp:
+        description: "Route signup traffic through Cloudflare WARP instead (WARP still gets Steam success:105)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -85,9 +89,22 @@ jobs:
           python -c "from steamgen.win_desktop import find_edge; print('browser:', find_edge())"
 
       # Steam rejects GitHub-hosted runner (Azure) egress with success:105.
-      # Install the free consumer Cloudflare WARP client and tunnel only the
-      # signup step (models are already cached).  WARP is a TUN interface, so
-      # the hidden browser and the direct-egress HTTP session both use it.
+      # A residential HTTPS proxy such as URnetwork's free hosted proxy keeps
+      # the hidden browser and the plain-HTTP submit session on one non-datacenter
+      # exit.  The proxy URL is a repository secret; never print or upload it.
+      - name: Verify signup egress proxy
+        if: ${{ inputs.proxy }}
+        shell: pwsh
+        env:
+          STEAMGEN_PROXY_URL: ${{ secrets.SIGNUP_PROXY_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:STEAMGEN_PROXY_URL) { throw "SIGNUP_PROXY_URL repository secret is not set" }
+          python scripts/live/check_egress.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Optional fallback kept for diagnostics.  Cloudflare WARP was verified
+      # live to connect but Steam still answered success:105 through WARP.
       - name: Route signup traffic through Cloudflare WARP
         if: ${{ inputs.warp }}
         shell: pwsh
@@ -153,6 +170,8 @@ jobs:
 
       - name: Run Steam account generator
         shell: pwsh
+        env:
+          STEAMGEN_PROXY_URL: ${{ inputs.proxy && secrets.SIGNUP_PROXY_URL || '' }}
         run: |
           $names = "${{ inputs.names }}".Trim()
           if (-not $names) {

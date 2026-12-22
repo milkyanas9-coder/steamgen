@@ -34,6 +34,7 @@ from typing import Any, Callable
 
 import requests
 
+from steamgen import netproxy
 from steamgen.cdp import CDP
 from steamgen.jsonstore import update_json_list
 from steamgen.mail import smailpro as sp
@@ -511,7 +512,11 @@ class SmailProWebInbox:
         )
         self.keep_browser = keep_browser
         self.keep_profile = keep_profile
-        self.log = log or (lambda msg: None)
+        self.log = (
+            (lambda msg: log(netproxy.redact(msg)))
+            if log
+            else (lambda msg: None)
+        )
         self.startup_timeout = timeout
         self.proc: subprocess.Popen | None = None
         self._hidden: object | None = None
@@ -548,6 +553,7 @@ class SmailProWebInbox:
             "--disable-background-timer-throttling",
             "--window-size=1280,900",
             "--window-position=-2000,-1200",
+            *netproxy.browser_proxy_args(),
             "--new-window",
             URL,
         ]
@@ -872,6 +878,7 @@ class SmailProWebInbox:
     def _http_poll_session(self) -> requests.Session:
         if self._http is None:
             s = requests.Session()
+            netproxy.apply_session_proxy(s)
             s.headers.update(
                 {
                     "User-Agent": (

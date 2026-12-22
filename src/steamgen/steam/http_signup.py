@@ -35,6 +35,8 @@ from typing import Any, Callable
 
 import requests
 
+from steamgen import netproxy
+
 STORE = "https://store.steampowered.com"
 JOIN_URL = STORE + "/join/?l=english"
 DEFAULT_UA = (
@@ -59,10 +61,13 @@ def make_session(
 
     The isolated Steam browser does not use the shell's ``HTTP(S)_PROXY`` env
     vars.  Steam validates the hCaptcha token against the submitting client's
-    IP, so the HTTP session must use the same direct egress as the browser.
+    IP, so the HTTP session must use the same egress as the browser.  When
+    ``STEAMGEN_PROXY_URL`` is set, both sides use that explicit proxy; shell
+    proxy variables are still ignored.
     """
     session = requests.Session()
     session.trust_env = False
+    netproxy.apply_session_proxy(session)
     lang = ", ".join(languages or []) or "en-US,en;q=0.9"
     session.headers.update(
         {
